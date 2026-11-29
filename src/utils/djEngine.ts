@@ -13,7 +13,7 @@ import {
   extractWaveformPeaks,
   generateDemoBeat,
 } from './audioEngine';
-import { detectMusicalKeyFromBuffer } from './djKeyDetection';
+import { detectMusicalKeyFromBuffer, getCamelotEntry } from './djKeyDetection';
 import { extractSpectrogramWindow } from './djSpectrogram';
 import { createLyricId, parseCaptionsFile } from './lrcParser';
 import {
@@ -2700,11 +2700,15 @@ export function createDjVideoFrameResolver(
   };
 }
 
+export type DjEqCrossoverMode = 'bpm' | 'harmonic' | 'manual';
+
 export interface DjEqCrossoverCalibration {
   lowCrossoverHz: number;
   midCenterHz: number;
   highCrossoverHz: number;
   voicingLabel: string;
+  camelotCode?: string;
+  harmonicRootHz?: number;
 }
 
 /**
@@ -2734,4 +2738,65 @@ export function computeBpmCalibratedEqCrossovers(bpm: number): DjEqCrossoverCali
     voicingLabel,
   };
 }
+
+/**
+ * Computes harmonic 3-band EQ crossover points locked to the track's detected
+ * key on the Camelot Wheel so bass/mid/air cuts fall cleanly along tonal octaves
+ * and consonant overtones rather than arbitrary fixed frequencies.
+ */
+export function computeHarmonicEqCrossovers(
+  camelotKey?: string | null,
+  options?: {
+    bpm?: number;
+    pitchPct?: number;
+    pitchLock?: boolean;
+  }
+): DjEqCrossoverCalibration {
+  const entry = getCamelotEntry(camelotKey);
+  if (!entry) {
+    const fallback = computeBpmCalibratedEqCrossovers(options?.bpm ?? 120);
+    return {
+      ...fallback,
+      voicingLabel: 'Harmonic · Awaiting Key',
+    };
+  }
+
+  // Octave-3 fundamental frequency in equal temperament (A4 = 440 Hz, C3..B3)
+  let tonicHz = 440 * Math.pow(2, (48 + entry.rootPitchClass - 69) / 12);
+  while (tonicHz < 174) tonicHz *= 2;
+  while (tonicHz > 348) tonicHz *= 0.5;
+
+  // When Pitch Lock is off, pitch-shifting transposes sounding harmonics proportionally
+  if (!options?.pitchLock && options?.pitchPct && Math.abs(options.pitchPct) > 0.05) {
+    const rate = Math.max(0.7, Math.min(1.35, 1 + options.pitchPct / 100));
+    tonicHz *= rate;
+    if (tonicHz < 155) tonicHz *= 2;
+    else if (tonicHz > 365) tonicHz *= 0.5;
+  }
+
+  const lowCrossoverHz = Math.max(120, Math.min(380, Math.round(tonicHz)));
+
+  // Minor keys center the mid bell on the 2-octave tonic (x4);
+  // Major keys voice the mid bell on the consonant major-3rd overtone (x5).
+  let midRaw = tonicHz * (entry.mode === 'major' ? 5 : 4);
+  if (midRaw > 1850) midRaw *= 0.5;
+  if (midRaw < 640) midRaw *= 2;
+  const midCenterHz = Math.max(600, Math.min(2000, Math.round(midRaw)));
+
+  // High shelf locks 4 octaves above the tonic root for phase-coherent brilliance
+  let highRaw = tonicHz * 16;
+  if (highRaw > 6000) highRaw *= 0.5;
+  if (highRaw < 2700) highRaw *= 2;
+  const highCrossoverHz = Math.max(2600, Math.min(6500, Math.round(highRaw)));
+
+  return {
+    lowCrossoverHz,
+    midCenterHz,
+    highCrossoverHz,
+    voicingLabel: `Harmonic ${entry.camelotKey} · ${entry.musicalKey}`,
+    camelotCode: entry.camelotKey,
+    harmonicRootHz: lowCrossoverHz,
+  };
+}
+
 

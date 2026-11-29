@@ -33,6 +33,7 @@ import {
   Repeat,
   RotateCcw,
   ShieldCheck,
+  Shuffle,
   Sliders,
   Sparkles,
   Square,
@@ -90,6 +91,7 @@ import {
   computeBeatMatchPhaseComparison,
   computeBeatPhaseMetrics,
   computeBpmCalibratedEqCrossovers,
+  computeHarmonicEqCrossovers,
   createBrickWallClipperCurve,
   createDjCuePointId,
   createDjVideoFrameResolver,
@@ -97,6 +99,7 @@ import {
   detectDefaultDjCuePoints,
   DJ_CUE_PRESETS,
   DjBpmTimingPreset,
+  DjEqCrossoverMode,
   DjScheduleRenderPlan,
   DjTransitionPlan,
   DjTransitionPreviewRender,
@@ -118,7 +121,9 @@ import {
   snapTrackBeatGridToNearestTransient,
 } from '../utils/djEngine';
 import {
+  createDjPitchLockPlaybackSession,
   createDjVinylScratchSession,
+  DjPitchLockPlaybackSession,
   DjVinylScratchSession,
 } from '../utils/djScratchEngine';
 import {
@@ -166,6 +171,34 @@ import {
   AutoMixPreference,
   requestAiAutoMixSuggestions,
 } from '../utils/djAutoMixAi';
+import {
+  BeatGridStepTiming,
+  buildTrackSequencerSteps,
+  cloneBeatPattern,
+  generateUniqueEuclideanPattern,
+  renderBeatSwappedAudioBuffer,
+  scheduleUniqueBeatStepVoice,
+  separateAudioAndBeats,
+  SeparatedAudioStems,
+  UNIQUE_BEAT_KITS,
+  UNIQUE_BEAT_PRESETS,
+  UniqueBeatKitId,
+  UniqueBeatLaneId,
+  UniqueBeatPattern,
+  UniqueBeatPresetId,
+} from '../utils/djBeatSeparator';
+import {
+  createDefaultDeckStemRouting,
+  DeckStemRoutingState,
+  renderSourceStemMixBuffer,
+  resolveDeckStemEffectiveGains,
+  separateSourceStemsWithAI,
+  SOURCE_STEM_META,
+  SourceStemBuffers,
+  SourceStemType,
+  STEM_FADER_TARGET_OPTIONS,
+  StemMixerFaderTarget,
+} from '../utils/djSourceStemSplitter';
 import { MixVideoFrameResolver } from '../utils/mixEngine';
 import { captureCanvasSnapshotPng } from '../utils/presetStorage';
 import {
@@ -254,6 +287,11 @@ interface DjStudioModalProps {
 interface LiveDeckAudioChain {
   source: AudioBufferSourceNode | null;
   sourceGain: GainNode | null;
+  pitchLockSession: DjPitchLockPlaybackSession | null;
+  stemPlaybackActive: boolean;
+  stemSources: Partial<Record<SourceStemType, AudioBufferSourceNode>>;
+  stemPitchLockSessions: Partial<Record<SourceStemType, DjPitchLockPlaybackSession>>;
+  stemGains: Partial<Record<SourceStemType, GainNode>>;
   scratchSession: DjVinylScratchSession | null;
   isScratching: boolean;
   lowEq: BiquadFilterNode;
@@ -404,10 +442,12 @@ interface DjTapBpmLogEntry {
   bpm: number;
   tapCount: number;
   timestampLabel: string;
+  recordedAtMs: number;
   deltaFromPrev: number | null;
 }
 
 const MAX_DJ_TAP_BPM_LOG = 5;
+const MAX_DJ_TAP_SESSION_HISTORY = 36;
 
 function extractWindowPeaks(
   buffer: AudioBuffer,
@@ -484,13 +524,27 @@ function drawPulsingBeatGridGlow(
   rgbHalo: string,
   pulse: number,
   isDownbeat: boolean,
-  emphasis = 1
+  emphasis = 1,
+  matchIntensity = 0
 ): void {
-  const scaled = Math.max(0, Math.min(1, pulse * emphasis));
+  const lockedBoost = Math.max(0, Math.min(1, matchIntensity));
+  const effectivePulse =
+    lockedBoost > 0
+      ? Math.max(pulse, 0.36 * lockedBoost) * (1 + 0.55 * lockedBoost)
+      : pulse;
+  const scaled = Math.max(0, Math.min(1.45, effectivePulse * emphasis));
   if (scaled < 0.02 || h <= 0) return;
 
-  const haloHalfW = isDownbeat ? 5.5 + scaled * 4.5 : 3.2 + scaled * 2.8;
-  const haloAlpha = (isDownbeat ? 0.24 : 0.13) * scaled;
+  const haloHalfW =
+    lockedBoost > 0
+      ? (isDownbeat ? 6.8 + scaled * 6.2 : 4.2 + scaled * 4.4)
+      : isDownbeat
+        ? 5.5 + Math.min(1, scaled) * 4.5
+        : 3.2 + Math.min(1, scaled) * 2.8;
+  const haloAlpha = Math.min(
+    0.72,
+    (isDownbeat ? 0.24 + lockedBoost * 0.16 : 0.13 + lockedBoost * 0.14) * scaled
+  );
 
   const grad = ctx.createLinearGradient(x - haloHalfW, 0, x + haloHalfW, 0);
   grad.addColorStop(0, `rgba(${rgbHalo}, 0)`);
@@ -500,10 +554,99 @@ function drawPulsingBeatGridGlow(
   ctx.fillStyle = grad;
   ctx.fillRect(x - haloHalfW, y, haloHalfW * 2, h);
 
-  const coreAlpha = (isDownbeat ? 0.6 : 0.34) * scaled;
-  const coreW = isDownbeat ? 1.6 : 1.1;
+  const coreAlpha = Math.min(
+    0.96,
+    (isDownbeat ? 0.6 + lockedBoost * 0.22 : 0.34 + lockedBoost * 0.26) * scaled
+  );
+  const coreW = isDownbeat ? 1.6 + lockedBoost * 0.7 : 1.1 + lockedBoost * 0.55;
   ctx.fillStyle = `rgba(${rgbCore}, ${coreAlpha.toFixed(3)})`;
   ctx.fillRect(x - coreW * 0.5, y, coreW, h);
+
+  if (lockedBoost > 0.2 && scaled >= 0.45) {
+    const hotAlpha = Math.min(0.85, (scaled - 0.35) * 0.58 * lockedBoost);
+    if (hotAlpha > 0.04) {
+      const hotW = isDownbeat ? 1.05 : 0.8;
+      ctx.fillStyle = `rgba(236, 253, 245, ${hotAlpha.toFixed(3)})`;
+      ctx.fillRect(x - hotW * 0.5, y, hotW, h);
+    }
+  }
+}
+
+function triggerDjMetronomeClick(
+  ctx: AudioContext,
+  destGain: GainNode,
+  whenSec: number,
+  isDownbeat: boolean,
+  accentDownbeat: boolean
+): void {
+  const accented = isDownbeat && accentDownbeat;
+  const t = Math.max(ctx.currentTime + 0.002, whenSec);
+
+  const primaryOsc = ctx.createOscillator();
+  const primaryEnv = ctx.createGain();
+  primaryOsc.type = 'triangle';
+  primaryOsc.frequency.setValueAtTime(accented ? 1580 : 980, t);
+  primaryOsc.frequency.exponentialRampToValueAtTime(accented ? 1140 : 760, t + 0.028);
+
+  const peakGain = accented ? 0.85 : 0.6;
+  const decaySec = accented ? 0.048 : 0.038;
+  primaryEnv.gain.setValueAtTime(0.0001, t);
+  primaryEnv.gain.linearRampToValueAtTime(peakGain, t + 0.0015);
+  primaryEnv.gain.exponentialRampToValueAtTime(0.0001, t + decaySec);
+
+  primaryOsc.connect(primaryEnv);
+  primaryEnv.connect(destGain);
+  primaryOsc.start(t);
+  primaryOsc.stop(t + decaySec + 0.01);
+
+  if (accented) {
+    const sheenOsc = ctx.createOscillator();
+    const sheenEnv = ctx.createGain();
+    sheenOsc.type = 'sine';
+    sheenOsc.frequency.setValueAtTime(2370, t);
+    sheenOsc.frequency.exponentialRampToValueAtTime(1820, t + 0.022);
+
+    sheenEnv.gain.setValueAtTime(0.0001, t);
+    sheenEnv.gain.linearRampToValueAtTime(0.36, t + 0.0012);
+    sheenEnv.gain.exponentialRampToValueAtTime(0.0001, t + 0.034);
+
+    sheenOsc.connect(sheenEnv);
+    sheenEnv.connect(destGain);
+    sheenOsc.start(t);
+    sheenOsc.stop(t + 0.042);
+  }
+}
+
+interface DeckPhaseAlignmentInfo {
+  offsetMs: number;
+  beatDelta: number;
+  status: 'locked' | 'drifting' | 'misaligned';
+  referenceLabel: string;
+  isMasterDeck?: boolean;
+  isPairMatched?: boolean;
+}
+
+interface HarmonicCrateMatchPreview {
+  trackId: string;
+  title: string;
+  camelotKey: string;
+  musicalKey?: string;
+  bpm: number;
+  label: string;
+  accentHex: string;
+  loadedOnDeck: 'A' | 'B' | null;
+}
+
+interface HarmonicWaveformLibraryCue {
+  sourceDeck: 'A' | 'B';
+  isLivePlaying: boolean;
+  sourceCamelotKey: string;
+  compatibleCamelotKeys: string[];
+  matches: HarmonicCrateMatchPreview[];
+  hoveredTrackId?: string | null;
+  onHoverTrack?: (trackId: string | null) => void;
+  onQuickLoadTrack?: (trackId: string, targetDeck: 'A' | 'B') => void;
+  onFocusLibraryMatches?: () => void;
 }
 
 interface TriBandWaveformCanvasProps {
@@ -523,6 +666,8 @@ interface TriBandWaveformCanvasProps {
   nudgeAccumMs?: number;
   nudgeFlash?: { deltaMs: number; nonce: number } | null;
   harmonicCompatibility?: HarmonicCompatibilityResult | null;
+  harmonicLibraryCue?: HarmonicWaveformLibraryCue | null;
+  phaseAlignment?: DeckPhaseAlignmentInfo | null;
   spectrogramMode?: DjSpectrogramMode;
   isGridEditMode?: boolean;
   isScratchMode?: boolean;
@@ -563,6 +708,8 @@ function TriBandWaveformCanvas({
   nudgeAccumMs = 0,
   nudgeFlash = null,
   harmonicCompatibility = null,
+  harmonicLibraryCue = null,
+  phaseAlignment = null,
   spectrogramMode = 'overlay',
   isGridEditMode = false,
   isScratchMode = false,
@@ -595,11 +742,23 @@ function TriBandWaveformCanvas({
     gridPoints: ReturnType<typeof getEffectiveBeatGridPoints>;
     accentHex: string;
     hasNudgeActive: boolean;
+    matchIntensity: number;
   } | null>(null);
   const gridDragLastXRef = useRef<number | null>(null);
   const gridDragTotalPxRef = useRef(0);
   const dragLastTimeRef = useRef<number>(0);
   const scratchEngagedRef = useRef(false);
+
+  const phaseMatchIntensity = useMemo(() => {
+    if (!phaseAlignment) return 0;
+    const isLocked =
+      phaseAlignment.isPairMatched ?? phaseAlignment.status === 'locked';
+    if (!isLocked) return 0;
+    return Math.max(
+      0.68,
+      Math.min(1, 1 - Math.abs(phaseAlignment.offsetMs) / 14)
+    );
+  }, [phaseAlignment]);
 
   const effectiveZoomPct = zoomPct > 0 ? zoomPct : viewMode === 'zoom' ? 45 : 0;
   const isZoomedView = Boolean(track && (viewMode === 'zoom' || zoomPct > 0));
@@ -870,6 +1029,7 @@ function TriBandWaveformCanvas({
       const beatPeriod = 60 / Math.max(40, getEffectiveBpm(track));
       const pxPerBeat = (beatPeriod / winSpan) * width;
       const labelStepBars = pxPerBeat >= 32 ? 1 : pxPerBeat >= 12 ? 2 : pxPerBeat >= 5 ? 4 : 8;
+      const isPhaseLocked = phaseMatchIntensity > 0;
 
       for (let idx = 0; idx < gridPoints.length; idx++) {
         const pt = gridPoints[idx];
@@ -882,8 +1042,11 @@ function TriBandWaveformCanvas({
             const subT = pt.timeSec + (sub / beatGridSubdivision) * beatPeriod;
             if (subT < winStart || subT > winEnd || subT > track.duration) continue;
             const sx = toX(subT);
-            ctx.fillStyle =
-              beatGridSubdivision === 4 && sub % 2 === 1
+            ctx.fillStyle = isPhaseLocked
+              ? beatGridSubdivision === 4 && sub % 2 === 1
+                ? 'rgba(110, 231, 183, 0.16)'
+                : 'rgba(110, 231, 183, 0.28)'
+              : beatGridSubdivision === 4 && sub % 2 === 1
                 ? 'rgba(255, 255, 255, 0.08)'
                 : 'rgba(148, 163, 184, 0.16)';
             ctx.fillRect(sx, height * 0.18, 1, height * 0.68);
@@ -893,10 +1056,17 @@ function TriBandWaveformCanvas({
         if (bx < 0 || bx > width) continue;
 
         if (pt.isDownbeat) {
-          ctx.fillStyle = isGridEditMode
-            ? 'rgba(250, 204, 21, 0.96)'
-            : 'rgba(250, 204, 21, 0.78)';
-          ctx.fillRect(bx - (isGridEditMode ? 1 : 0.5), 0, isGridEditMode ? 2 : 1.5, height);
+          ctx.fillStyle = isPhaseLocked
+            ? 'rgba(167, 243, 208, 0.96)'
+            : isGridEditMode
+              ? 'rgba(250, 204, 21, 0.96)'
+              : 'rgba(250, 204, 21, 0.78)';
+          ctx.fillRect(
+            bx - (isGridEditMode || isPhaseLocked ? 1 : 0.5),
+            0,
+            isGridEditMode || isPhaseLocked ? 2 : 1.5,
+            height
+          );
 
           if (isGridEditMode && !track.beatGridLocked) {
             // Top & bottom diamond grab handles on downbeats when editing beat grid
@@ -916,7 +1086,9 @@ function TriBandWaveformCanvas({
           }
 
           if (pt.barNumber % labelStepBars === 1 || labelStepBars === 1) {
-            ctx.fillStyle = 'rgba(250, 204, 21, 0.94)';
+            ctx.fillStyle = isPhaseLocked
+              ? 'rgba(167, 243, 208, 0.98)'
+              : 'rgba(250, 204, 21, 0.94)';
             ctx.font = 'bold 8px "JetBrains Mono", monospace';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'top';
@@ -927,19 +1099,25 @@ function TriBandWaveformCanvas({
             );
           }
         } else if (pxPerBeat >= 5) {
-          ctx.fillStyle = isGridEditMode
-            ? 'rgba(255, 255, 255, 0.44)'
-            : isZoom
-              ? 'rgba(255, 255, 255, 0.28)'
-              : 'rgba(255, 255, 255, 0.14)';
+          ctx.fillStyle = isPhaseLocked
+            ? isZoom
+              ? 'rgba(110, 231, 183, 0.56)'
+              : 'rgba(110, 231, 183, 0.36)'
+            : isGridEditMode
+              ? 'rgba(255, 255, 255, 0.44)'
+              : isZoom
+                ? 'rgba(255, 255, 255, 0.28)'
+                : 'rgba(255, 255, 255, 0.14)';
           ctx.fillRect(
             bx,
             isZoom || isGridEditMode ? 8 : height * 0.72,
-            isGridEditMode && isZoom ? 1.25 : 1,
+            (isGridEditMode && isZoom) || isPhaseLocked ? 1.25 : 1,
             isZoom || isGridEditMode ? height - 8 : height * 0.28
           );
           if (isZoom && pxPerBeat >= 34) {
-            ctx.fillStyle = 'rgba(226, 232, 240, 0.6)';
+            ctx.fillStyle = isPhaseLocked
+              ? 'rgba(167, 243, 208, 0.85)'
+              : 'rgba(226, 232, 240, 0.6)';
             ctx.font = '8px "JetBrains Mono", monospace';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'top';
@@ -1036,6 +1214,16 @@ function TriBandWaveformCanvas({
     } else {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(px - 1, 0, 2, height);
+      if (syncToBeatGrid && !freeTransientSeek && !isGridEditMode && track) {
+        ctx.fillStyle = accentHex;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px + 4, 4);
+        ctx.lineTo(px, 8);
+        ctx.lineTo(px - 4, 4);
+        ctx.closePath();
+        ctx.fill();
+      }
     }
 
     // Grid Edit or Vinyl Scratch status badge in top-right corner
@@ -1174,6 +1362,31 @@ function TriBandWaveformCanvas({
         ctx.arc(boxX + boxW - 6, keyBoxY + 6.5, 2.4, 0, Math.PI * 2);
         ctx.fill();
       }
+
+      if (harmonicLibraryCue && harmonicLibraryCue.matches.length > 0) {
+        const matchHudText = `${harmonicLibraryCue.matches.length} HARMONIC IN LIB`;
+        ctx.font = 'bold 8px "JetBrains Mono", monospace';
+        const mTextW = ctx.measureText(matchHudText).width;
+        const mBoxW = Math.round(mTextW + 16);
+        const mBoxX = boxX + boxW + 5;
+        if (mBoxX + mBoxW < width - 85) {
+          ctx.fillStyle = 'rgba(6, 78, 59, 0.88)';
+          ctx.fillRect(mBoxX, keyBoxY, mBoxW, 13);
+          ctx.strokeStyle = 'rgba(52, 211, 153, 0.78)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(mBoxX, keyBoxY, mBoxW, 13);
+
+          ctx.fillStyle = '#34d399';
+          ctx.beginPath();
+          ctx.arc(mBoxX + 6, keyBoxY + 6.5, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = '#a7f3d0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(matchHudText, mBoxX + 11, keyBoxY + 6.5);
+        }
+      }
     }
 
     const beatPeriod = track ? 60 / Math.max(40, getEffectiveBpm(track)) : 0.5;
@@ -1194,6 +1407,7 @@ function TriBandWaveformCanvas({
       gridPoints,
       accentHex,
       hasNudgeActive: Boolean(nudgeFlash || isGridEditMode || Math.abs(nudgeAccumMs) >= 0.5),
+      matchIntensity: phaseMatchIntensity,
     };
 
     ctx.restore();
@@ -1208,11 +1422,15 @@ function TriBandWaveformCanvas({
     viewMode,
     effectiveZoomPct,
     isZoomedView,
+    freeTransientSeek,
+    syncToBeatGrid,
     loopWindowStartSec,
     loopWindowEndSec,
     nudgeAccumMs,
     nudgeFlash,
     harmonicCompatibility,
+    harmonicLibraryCue,
+    phaseMatchIntensity,
     spectrogramMode,
     isGridEditMode,
     isScratchMode,
@@ -1253,14 +1471,22 @@ function TriBandWaveformCanvas({
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const clock = masterBeatClockRef?.current ?? { phase: 0, beatIndex: 0 };
-    const pulse = reducedMotion ? 0.28 : computeMasterBeatGlowPulse(clock.phase);
+    const matchIntensity = layout.matchIntensity;
+    const pulse = reducedMotion
+      ? matchIntensity > 0
+        ? 0.58
+        : 0.28
+      : computeMasterBeatGlowPulse(clock.phase);
     const nudgeBoost = layout.hasNudgeActive ? 1.18 : 1;
+    const lockEmphasis = matchIntensity > 0 ? 1 + 0.38 * matchIntensity : 1;
     const downbeatAccent = clock.beatIndex === 0 ? 1.2 : 1;
 
     const rgbPair =
-      layout.accentHex.toLowerCase() === '#f59e0b'
-        ? { core: '252, 211, 77', halo: '245, 158, 11' }
-        : { core: '103, 232, 249', halo: '34, 211, 238' };
+      matchIntensity > 0
+        ? { core: '167, 243, 208', halo: '52, 211, 153' }
+        : layout.accentHex.toLowerCase() === '#f59e0b'
+          ? { core: '252, 211, 77', halo: '245, 158, 11' }
+          : { core: '103, 232, 249', halo: '34, 211, 238' };
 
     gCtx.beginPath();
     gCtx.rect(1, 1, Math.max(0, width - 2), Math.max(0, height - 2));
@@ -1287,7 +1513,8 @@ function TriBandWaveformCanvas({
             rgbPair.halo,
             pulse,
             false,
-            0.34 * nudgeBoost
+            0.34 * nudgeBoost * lockEmphasis,
+            matchIntensity * 0.65
           );
         }
       }
@@ -1301,11 +1528,12 @@ function TriBandWaveformCanvas({
           bx,
           0,
           height,
-          '253, 224, 71',
-          '250, 204, 21',
+          matchIntensity > 0 ? '254, 240, 138' : '253, 224, 71',
+          matchIntensity > 0 ? '110, 231, 183' : '250, 204, 21',
           pulse,
           true,
-          downbeatAccent * nudgeBoost
+          downbeatAccent * nudgeBoost * lockEmphasis,
+          matchIntensity
         );
       } else if (layout.pxPerBeat >= 5) {
         const y0 = layout.isZoom || layout.isGridEditMode ? 8 : height * 0.72;
@@ -1319,7 +1547,8 @@ function TriBandWaveformCanvas({
           rgbPair.halo,
           pulse,
           false,
-          0.95 * nudgeBoost
+          0.95 * nudgeBoost * lockEmphasis,
+          matchIntensity
         );
       }
     }
@@ -1339,6 +1568,7 @@ function TriBandWaveformCanvas({
     effectiveZoomPct,
     isGridEditMode,
     nudgeFlash,
+    phaseMatchIntensity,
   ]);
 
   useEffect(() => {
@@ -1360,67 +1590,92 @@ function TriBandWaveformCanvas({
   const snapTargetBeats = gridBeatTimes.length > 0 ? gridBeatTimes : track?.beatTimes ?? [];
 
   return (
-    <div className="relative w-full">
-      <canvas
-        ref={canvasRef}
-        onPointerDown={(e) => {
-          if (!interactiveDragEnabled || !track) return;
-          gridDragLastXRef.current = e.clientX;
-          dragLastTimeRef.current = performance.now();
-          gridDragTotalPxRef.current = 0;
-          scratchEngagedRef.current = false;
-          e.currentTarget.setPointerCapture(e.pointerId);
-        }}
-        onPointerMove={(e) => {
-          if (!interactiveDragEnabled || !track || gridDragLastXRef.current === null) return;
-          const now = performance.now();
-          const dx = e.clientX - gridDragLastXRef.current;
-          const dtSec = Math.max(0.008, Math.min(0.08, (now - dragLastTimeRef.current) / 1000));
-          gridDragLastXRef.current = e.clientX;
-          dragLastTimeRef.current = now;
-          gridDragTotalPxRef.current += Math.abs(dx);
+    <div className="w-full">
+      <div className="relative w-full">
+        <canvas
+          ref={canvasRef}
+          onPointerDown={(e) => {
+            if (!interactiveDragEnabled || !track) return;
+            gridDragLastXRef.current = e.clientX;
+            dragLastTimeRef.current = performance.now();
+            gridDragTotalPxRef.current = 0;
+            scratchEngagedRef.current = false;
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!interactiveDragEnabled || !track || gridDragLastXRef.current === null) return;
+            const now = performance.now();
+            const dx = e.clientX - gridDragLastXRef.current;
+            const dtSec = Math.max(0.008, Math.min(0.08, (now - dragLastTimeRef.current) / 1000));
+            gridDragLastXRef.current = e.clientX;
+            dragLastTimeRef.current = now;
+            gridDragTotalPxRef.current += Math.abs(dx);
 
-          if (isGridEditMode) {
-            if (track.beatGridLocked || !onDragBeatGridMs || Math.abs(dx) < 0.2) return;
-            const width = e.currentTarget.clientWidth || 420;
-            const winSpan = isZoomedView
-              ? Math.max(0.15, zoomBounds.end - zoomBounds.start)
-              : Math.min(2.4, Math.max(0.4, track.duration * 0.04));
-            const deltaMs = (dx / Math.max(80, width)) * winSpan * 1000;
-            onDragBeatGridMs(deltaMs);
-            return;
-          }
-
-          if (isScratchMode && gridDragTotalPxRef.current >= 3.5) {
-            if (!scratchEngagedRef.current) {
-              scratchEngagedRef.current = true;
-              onScratchStart?.();
+            if (isGridEditMode) {
+              if (track.beatGridLocked || !onDragBeatGridMs || Math.abs(dx) < 0.2) return;
+              const width = e.currentTarget.clientWidth || 420;
+              const winSpan = isZoomedView
+                ? Math.max(0.15, zoomBounds.end - zoomBounds.start)
+                : Math.min(2.4, Math.max(0.4, track.duration * 0.04));
+              const deltaMs = (dx / Math.max(80, width)) * winSpan * 1000;
+              onDragBeatGridMs(deltaMs);
+              return;
             }
-            const width = Math.max(120, e.currentTarget.clientWidth || 420);
-            const deltaSec = isZoomedView
-              ? -(dx / width) *
-                Math.max(0.6, Math.min(3.5, zoomBounds.end - zoomBounds.start)) *
-                (scratchSensitivitySec / 1.8)
-              : (dx / width) * scratchSensitivitySec;
-            const velocityRate = deltaSec / dtSec;
-            onScratchMove?.(deltaSec, velocityRate);
-          }
-        }}
-        onPointerUp={(e) => {
-          if (!interactiveDragEnabled) return;
-          const wasScratching = scratchEngagedRef.current;
-          const wasClick = gridDragTotalPxRef.current < 3.5;
-          gridDragLastXRef.current = null;
-          gridDragTotalPxRef.current = 0;
-          scratchEngagedRef.current = false;
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-          }
-          if (wasScratching && !isGridEditMode) {
-            onScratchEnd?.();
-            return;
-          }
-          if (wasClick && track) {
+
+            if (isScratchMode && gridDragTotalPxRef.current >= 3.5) {
+              if (!scratchEngagedRef.current) {
+                scratchEngagedRef.current = true;
+                onScratchStart?.();
+              }
+              const width = Math.max(120, e.currentTarget.clientWidth || 420);
+              const deltaSec = isZoomedView
+                ? -(dx / width) *
+                  Math.max(0.6, Math.min(3.5, zoomBounds.end - zoomBounds.start)) *
+                  (scratchSensitivitySec / 1.8)
+                : (dx / width) * scratchSensitivitySec;
+              const velocityRate = deltaSec / dtSec;
+              onScratchMove?.(deltaSec, velocityRate);
+            }
+          }}
+          onPointerUp={(e) => {
+            if (!interactiveDragEnabled) return;
+            const wasScratching = scratchEngagedRef.current;
+            const wasClick = gridDragTotalPxRef.current < 3.5;
+            gridDragLastXRef.current = null;
+            gridDragTotalPxRef.current = 0;
+            scratchEngagedRef.current = false;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            if (wasScratching && !isGridEditMode) {
+              onScratchEnd?.();
+              return;
+            }
+            if (wasClick && track) {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const rawTime = isZoomedView
+                ? zoomBounds.start + frac * (zoomBounds.end - zoomBounds.start)
+                : frac * track.duration;
+              const clamped = Math.max(0, Math.min(track.duration - 0.05, rawTime));
+              onSeekOrCue(
+                useExactTransientSeek
+                  ? Number(clamped.toFixed(3))
+                  : findNearestBeat(snapTargetBeats, clamped)
+              );
+            }
+          }}
+          onPointerCancel={() => {
+            const wasScratching = scratchEngagedRef.current;
+            gridDragLastXRef.current = null;
+            gridDragTotalPxRef.current = 0;
+            scratchEngagedRef.current = false;
+            if (wasScratching && !isGridEditMode) {
+              onScratchEnd?.();
+            }
+          }}
+          onClick={(e) => {
+            if (!track || interactiveDragEnabled) return;
             const rect = e.currentTarget.getBoundingClientRect();
             const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
             const rawTime = isZoomedView
@@ -1432,61 +1687,225 @@ function TriBandWaveformCanvas({
                 ? Number(clamped.toFixed(3))
                 : findNearestBeat(snapTargetBeats, clamped)
             );
+          }}
+          title={
+            !track
+              ? undefined
+              : isGridEditMode
+                ? track.beatGridLocked
+                  ? 'Beat grid is locked — unlock in Grid Editor to drag'
+                  : 'Drag horizontally to slide beat-grid lines onto audio transients, or click to seek'
+                : isScratchMode
+                  ? 'Drag horizontally to vinyl-scratch playback speed (forward & reverse), or click to seek'
+                  : useExactTransientSeek
+                    ? 'Click anywhere to jump directly to exact millisecond transient (Free Seek)'
+                    : 'Click anywhere to snap playhead / cue to nearest beat'
           }
-        }}
-        onPointerCancel={() => {
-          const wasScratching = scratchEngagedRef.current;
-          gridDragLastXRef.current = null;
-          gridDragTotalPxRef.current = 0;
-          scratchEngagedRef.current = false;
-          if (wasScratching && !isGridEditMode) {
-            onScratchEnd?.();
-          }
-        }}
-        onClick={(e) => {
-          if (!track || interactiveDragEnabled) return;
-          const rect = e.currentTarget.getBoundingClientRect();
-          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-          const rawTime = isZoomedView
-            ? zoomBounds.start + frac * (zoomBounds.end - zoomBounds.start)
-            : frac * track.duration;
-          const clamped = Math.max(0, Math.min(track.duration - 0.05, rawTime));
-          onSeekOrCue(
-            useExactTransientSeek
-              ? Number(clamped.toFixed(3))
-              : findNearestBeat(snapTargetBeats, clamped)
-          );
-        }}
-        title={
-          !track
-            ? undefined
-            : isGridEditMode
-              ? track.beatGridLocked
-                ? 'Beat grid is locked — unlock in Grid Editor to drag'
-                : 'Drag horizontally to slide beat-grid lines onto audio transients, or click to seek'
-              : isScratchMode
-                ? 'Drag horizontally to vinyl-scratch playback speed (forward & reverse), or click to seek'
-                : useExactTransientSeek
-                  ? 'Click anywhere to jump directly to exact millisecond transient (Free Seek)'
-                  : 'Click anywhere to snap playhead / cue to nearest beat'
-        }
-        className={`w-full rounded-lg border block touch-none select-none ${
-          isGridEditMode
-            ? track?.beatGridLocked
-              ? 'h-[86px] border-slate-500/40 cursor-not-allowed'
-              : 'h-[86px] border-amber-400/55 ring-1 ring-amber-400/25 cursor-grab active:cursor-grabbing'
-            : isScratchMode && track
-              ? isScratching
-                ? `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-cyan-400/75 ring-1 ring-cyan-400/40 cursor-grabbing`
-                : `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-white/[0.1] hover:border-cyan-400/40 cursor-grab active:cursor-grabbing`
-              : `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-white/[0.08] cursor-pointer`
-        }`}
-      />
-      <canvas
-        ref={glowCanvasRef}
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 w-full h-full rounded-lg"
-      />
+          className={`w-full rounded-lg border block touch-none select-none ${
+            isGridEditMode
+              ? track?.beatGridLocked
+                ? 'h-[86px] border-slate-500/40 cursor-not-allowed'
+                : 'h-[86px] border-amber-400/55 ring-1 ring-amber-400/25 cursor-grab active:cursor-grabbing'
+              : isScratchMode && track
+                ? isScratching
+                  ? `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-cyan-400/75 ring-1 ring-cyan-400/40 cursor-grabbing`
+                  : `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-white/[0.1] hover:border-cyan-400/40 cursor-grab active:cursor-grabbing`
+                : phaseMatchIntensity > 0 && showBeatGrid
+                  ? `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-emerald-400/45 shadow-[0_0_16px_rgba(52,211,153,0.16)] cursor-pointer`
+                  : `${spectrogramMode !== 'off' ? 'h-[82px]' : 'h-[68px]'} border-white/[0.08] cursor-pointer`
+          }`}
+        />
+        <canvas
+          ref={glowCanvasRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 w-full h-full rounded-lg"
+        />
+      </div>
+
+      {/* Phase-Alignment Meter & Visual Deviation Bar */}
+      {track && phaseAlignment && (
+        <div
+          className={`mt-1.5 px-2.5 py-1.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 transition-colors ${
+            phaseAlignment.status === 'locked'
+              ? 'bg-emerald-950/25 border-emerald-400/35'
+              : phaseAlignment.status === 'drifting'
+                ? 'bg-amber-950/20 border-amber-400/30'
+                : 'bg-[#090b10] border-white/[0.09]'
+          }`}
+          role="meter"
+          aria-label={`Phase alignment meter ${phaseAlignment.referenceLabel}`}
+          aria-valuemin={-50}
+          aria-valuemax={50}
+          aria-valuenow={Math.round(Math.max(-50, Math.min(50, phaseAlignment.offsetMs)))}
+        >
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[10px] font-semibold text-slate-200 whitespace-nowrap">
+              Phase Meter
+            </span>
+            <span className="text-[9px] font-medium text-slate-400 whitespace-nowrap">
+              {phaseAlignment.referenceLabel}
+            </span>
+          </div>
+
+          {(() => {
+            const clampedNorm = Math.max(-1, Math.min(1, phaseAlignment.offsetMs / 50));
+            const halfPct = Math.abs(clampedNorm) * 50;
+            const fillLeftPct = clampedNorm >= 0 ? 50 : 50 - halfPct;
+            const needleLeftPct = 50 + clampedNorm * 50;
+            const isMatched = phaseAlignment.status === 'locked';
+            const barTone = isMatched
+              ? 'bg-emerald-400'
+              : phaseAlignment.status === 'drifting'
+                ? 'bg-amber-400'
+                : 'bg-rose-400';
+
+            return (
+              <div className="flex-1 min-w-[130px] max-w-[340px] flex items-center gap-1.5">
+                <span className="text-[8px] font-mono tabular-nums text-slate-500 hidden sm:inline">
+                  -50
+                </span>
+                <div className="relative flex-1 h-3 rounded bg-[#07090e] border border-white/[0.1] overflow-hidden">
+                  {/* ±10ms centered Phase-Lock target window */}
+                  <div
+                    className={`absolute top-0 bottom-0 left-[40%] w-[20%] border-x ${
+                      isMatched
+                        ? 'bg-emerald-400/18 border-emerald-400/45'
+                        : 'bg-white/[0.03] border-white/[0.08]'
+                    }`}
+                  />
+                  {/* Zero-deviation center target line */}
+                  <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/55 -translate-x-1/2 z-10" />
+                  {/* Bipolar visual deviation bar */}
+                  {halfPct > 0.4 && (
+                    <div
+                      style={{
+                        left: `${fillLeftPct.toFixed(2)}%`,
+                        width: `${halfPct.toFixed(2)}%`,
+                      }}
+                      className={`absolute top-0.5 bottom-0.5 rounded-[2px] transition-all duration-75 ${barTone} ${
+                        isMatched ? 'opacity-85' : 'opacity-80'
+                      }`}
+                    />
+                  )}
+                  {/* Crisp deviation cursor */}
+                  <div
+                    style={{ left: `${needleLeftPct.toFixed(2)}%` }}
+                    className={`absolute top-0 bottom-0 w-[3px] -ml-[1.5px] rounded-full transition-all duration-75 z-20 ${barTone} ${
+                      isMatched ? 'shadow-[0_0_8px_rgba(52,211,153,0.95)]' : ''
+                    }`}
+                  />
+                </div>
+                <span className="text-[8px] font-mono tabular-nums text-slate-500 hidden sm:inline">
+                  +50
+                </span>
+              </div>
+            );
+          })()}
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`text-[9px] font-bold tracking-wide whitespace-nowrap ${
+                phaseAlignment.status === 'locked'
+                  ? 'text-emerald-300'
+                  : phaseAlignment.status === 'drifting'
+                    ? 'text-amber-300'
+                    : 'text-rose-300'
+              }`}
+            >
+              {phaseAlignment.status === 'locked'
+                ? 'MATCHED'
+                : phaseAlignment.status === 'drifting'
+                  ? 'DRIFT'
+                  : 'OFF GRID'}
+            </span>
+            <span className="text-[10px] font-mono tabular-nums text-slate-200 whitespace-nowrap">
+              {phaseAlignment.offsetMs >= 0 ? '+' : ''}
+              {phaseAlignment.offsetMs.toFixed(1)} ms
+            </span>
+            <span className="text-[9px] font-mono tabular-nums text-slate-400 hidden md:inline whitespace-nowrap">
+              {phaseAlignment.beatDelta >= 0 ? '+' : ''}
+              {phaseAlignment.beatDelta.toFixed(2)}B
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Camelot Harmonic Library Cue inside Waveform View */}
+      {track && harmonicLibraryCue && (
+        <div className="mt-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-400/25 bg-[#090d12] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[10px] font-semibold text-emerald-300 whitespace-nowrap flex items-center gap-1">
+              <Sparkles className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span>Harmonic Crate</span>
+            </span>
+            <span className="text-[9px] font-mono tabular-nums text-slate-300 whitespace-nowrap">
+              {harmonicLibraryCue.isLivePlaying ? 'Playing' : 'Cue'}{' '}
+              {harmonicLibraryCue.sourceDeck} · {harmonicLibraryCue.sourceCamelotKey}
+            </span>
+            <span className="text-[9px] font-mono tabular-nums text-slate-500 hidden sm:inline whitespace-nowrap">
+              Wheel: {harmonicLibraryCue.compatibleCamelotKeys.join(' · ')}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            {harmonicLibraryCue.matches.length === 0 ? (
+              <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                No compatible Camelot tracks in library yet
+              </span>
+            ) : (
+              <>
+                {harmonicLibraryCue.matches.slice(0, 3).map((m) => {
+                  const targetDeck: 'A' | 'B' = harmonicLibraryCue.sourceDeck === 'A' ? 'B' : 'A';
+                  const isHovered = harmonicLibraryCue.hoveredTrackId === m.trackId;
+                  return (
+                    <button
+                      key={m.trackId}
+                      type="button"
+                      onMouseEnter={() => harmonicLibraryCue.onHoverTrack?.(m.trackId)}
+                      onMouseLeave={() => harmonicLibraryCue.onHoverTrack?.(null)}
+                      onFocus={() => harmonicLibraryCue.onHoverTrack?.(m.trackId)}
+                      onBlur={() => harmonicLibraryCue.onHoverTrack?.(null)}
+                      onClick={() => harmonicLibraryCue.onQuickLoadTrack?.(m.trackId, targetDeck)}
+                      title={`Load "${m.title}" (${m.camelotKey} · ${m.label} · ${m.bpm} BPM) to Deck ${targetDeck}`}
+                      style={{
+                        borderColor: isHovered ? m.accentHex : `${m.accentHex}66`,
+                        backgroundColor: isHovered ? `${m.accentHex}24` : `${m.accentHex}12`,
+                      }}
+                      className="px-2 py-0.5 rounded border text-[10px] flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap max-w-[195px]"
+                    >
+                      <span
+                        style={{ backgroundColor: m.accentHex }}
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                      />
+                      <span
+                        style={{ color: m.accentHex }}
+                        className="font-mono font-bold shrink-0"
+                      >
+                        {m.camelotKey}
+                      </span>
+                      <span className="text-slate-100 truncate font-medium">
+                        {m.title}
+                      </span>
+                      <span className="text-[9px] text-slate-400 font-mono tabular-nums shrink-0">
+                        {m.loadedOnDeck ? `On ${m.loadedOnDeck}` : `→ ${targetDeck}`}
+                      </span>
+                    </button>
+                  );
+                })}
+                {harmonicLibraryCue.onFocusLibraryMatches && (
+                  <button
+                    type="button"
+                    onClick={harmonicLibraryCue.onFocusLibraryMatches}
+                    className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[9.5px] font-semibold text-emerald-200 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Highlight {harmonicLibraryCue.matches.length} in Library
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1499,6 +1918,7 @@ interface SmartCrossfadeOverlapCanvasProps {
   playheadSec: number;
   showBeatGrid?: boolean;
   beatGridSubdivision?: 1 | 2 | 4;
+  snapToGrid?: boolean;
   previewHighlight?: { startSec: number; endSec: number; label: string } | null;
   previewPlayheadSec?: number | null;
   masterBeatClockRef?: { current: MasterBeatClockState };
@@ -1529,6 +1949,7 @@ function SmartCrossfadeOverlapCanvas({
   playheadSec,
   showBeatGrid = true,
   beatGridSubdivision = 2,
+  snapToGrid = true,
   previewHighlight = null,
   previewPlayheadSec = null,
   masterBeatClockRef,
@@ -1871,6 +2292,16 @@ function SmartCrossfadeOverlapCanvas({
       const px = toX(playheadSec);
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(px - 1, 0, 2, height);
+      if (snapToGrid) {
+        ctx.fillStyle = '#22d3ee';
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px + 4.5, 4.5);
+        ctx.lineTo(px, 9);
+        ctx.lineTo(px - 4.5, 4.5);
+        ctx.closePath();
+        ctx.fill();
+      }
     }
 
     // Active 5-second Preview Playhead
@@ -1913,6 +2344,7 @@ function SmartCrossfadeOverlapCanvas({
     previewPlayheadSec,
     showBeatGrid,
     beatGridSubdivision,
+    snapToGrid,
     windowBounds,
   ]);
 
@@ -2012,7 +2444,7 @@ function SmartCrossfadeOverlapCanvas({
           height * 0.52,
           height * 0.46,
           isAligned
-            ? '110, 231, 183'
+            ? '167, 243, 208'
             : pt.isDownbeat
               ? '252, 211, 77'
               : '253, 186, 116',
@@ -2023,7 +2455,8 @@ function SmartCrossfadeOverlapCanvas({
               : '245, 158, 11',
           pulse,
           pt.isDownbeat || isAligned,
-          isAligned ? 1.25 : pt.isDownbeat ? downbeatAccent : 0.9
+          isAligned ? 1.45 : pt.isDownbeat ? downbeatAccent : 0.9,
+          isAligned ? 0.9 : 0
         );
 
         if (isAligned) {
@@ -2068,7 +2501,13 @@ function SmartCrossfadeOverlapCanvas({
           const t = windowBounds.start + frac * (windowBounds.end - windowBounds.start);
           onSeekTimeline(Math.max(0, Math.min(plan.totalDurationSec, t)));
         }}
-        title={plan ? 'Click anywhere along the overlap timeline to seek & audition' : undefined}
+        title={
+          plan
+            ? snapToGrid
+              ? 'Snap-to-Grid ON: Click anywhere along the overlap timeline to seek & align to the nearest beat marker'
+              : 'Click anywhere along the overlap timeline to seek & audition'
+            : undefined
+        }
         className="w-full h-28 rounded-lg border border-white/[0.08] cursor-pointer block"
       />
       <canvas
@@ -2457,6 +2896,13 @@ function BeatGridPhaseAlignmentCanvas({
       width * 0.5 +
       (((sourceT - layout.timeB) / layout.safeRateB) / layout.realHalfWinSec) * (width * 0.5);
 
+    const isScopePhaseLocked = layout.phaseComparison?.status === 'locked';
+    const scopeMatchIntensity =
+      isScopePhaseLocked && layout.phaseComparison
+        ? Math.max(0.68, Math.min(1, 1 - Math.abs(layout.phaseComparison.phaseOffsetMs) / 14))
+        : 0;
+    const scopeLockEmphasis = scopeMatchIntensity > 0 ? 1 + 0.35 * scopeMatchIntensity : 1;
+
     const rawBeatSecA = 60 / Math.max(40, getEffectiveBpm(layout.deckA));
     const beatPointsA: Array<{ x: number; isDown: boolean }> = [];
     for (const pt of gridA) {
@@ -2470,11 +2916,12 @@ function BeatGridPhaseAlignmentCanvas({
             toXA(subT),
             14,
             laneAH - 14,
-            '103, 232, 249',
-            '34, 211, 238',
+            scopeMatchIntensity > 0 ? '167, 243, 208' : '103, 232, 249',
+            scopeMatchIntensity > 0 ? '52, 211, 153' : '34, 211, 238',
             pulse,
             false,
-            0.34
+            0.34 * scopeLockEmphasis,
+            scopeMatchIntensity * 0.65
           );
         }
       }
@@ -2486,11 +2933,22 @@ function BeatGridPhaseAlignmentCanvas({
           x,
           0,
           laneAH + 6,
-          pt.isDownbeat ? '253, 224, 71' : '103, 232, 249',
-          pt.isDownbeat ? '250, 204, 21' : '34, 211, 238',
+          scopeMatchIntensity > 0
+            ? pt.isDownbeat
+              ? '254, 240, 138'
+              : '167, 243, 208'
+            : pt.isDownbeat
+              ? '253, 224, 71'
+              : '103, 232, 249',
+          scopeMatchIntensity > 0
+            ? '52, 211, 153'
+            : pt.isDownbeat
+              ? '250, 204, 21'
+              : '34, 211, 238',
           pulse,
           pt.isDownbeat,
-          pt.isDownbeat ? downbeatAccent : 1
+          (pt.isDownbeat ? downbeatAccent : 1) * scopeLockEmphasis,
+          scopeMatchIntensity
         );
       }
     }
@@ -2508,11 +2966,12 @@ function BeatGridPhaseAlignmentCanvas({
             toXB(subT),
             laneBY,
             laneBH - 14,
-            '253, 186, 116',
-            '245, 158, 11',
+            scopeMatchIntensity > 0 ? '167, 243, 208' : '253, 186, 116',
+            scopeMatchIntensity > 0 ? '52, 211, 153' : '245, 158, 11',
             pulse,
             false,
-            0.34
+            0.34 * scopeLockEmphasis,
+            scopeMatchIntensity * 0.65
           );
         }
       }
@@ -2526,40 +2985,45 @@ function BeatGridPhaseAlignmentCanvas({
             break;
           }
         }
+        const lineMatch = isNearAligned ? Math.max(0.85, scopeMatchIntensity) : scopeMatchIntensity;
         drawPulsingBeatGridGlow(
           gCtx,
           x,
           laneBY - 6,
           laneBH + 6,
-          isNearAligned
-            ? '110, 231, 183'
+          lineMatch > 0
+            ? pt.isDownbeat
+              ? '254, 240, 138'
+              : '167, 243, 208'
             : pt.isDownbeat
               ? '252, 211, 77'
               : '253, 186, 116',
-          isNearAligned
+          lineMatch > 0
             ? '52, 211, 153'
             : pt.isDownbeat
               ? '251, 191, 36'
               : '245, 158, 11',
           pulse,
           pt.isDownbeat || isNearAligned,
-          isNearAligned ? 1.25 : pt.isDownbeat ? downbeatAccent : 1
+          (isNearAligned ? 1.38 : pt.isDownbeat ? downbeatAccent : 1) * scopeLockEmphasis,
+          lineMatch
         );
       }
     }
 
     // Subtle beat-synced phase lock pulse along center reticle when locked or drifting closely
-    if (layout.phaseComparison?.status === 'locked') {
+    if (isScopePhaseLocked) {
       drawPulsingBeatGridGlow(
         gCtx,
         width * 0.5,
         0,
         height,
-        '110, 231, 183',
+        '167, 243, 208',
         '52, 211, 153',
         pulse,
         true,
-        0.78
+        1.15,
+        scopeMatchIntensity
       );
     } else if (beatPointsB.length > 0 && beatPointsA.length > 0) {
       // Pulse emerald on any aligned pair bridge inside the center strip
@@ -2714,6 +3178,9 @@ export function DjStudioModal({
   const [crate, setCrate] = useState<DjTrackAsset[]>([]);
   const [deckATrackId, setDeckATrackId] = useState<string | null>(null);
   const [deckBTrackId, setDeckBTrackId] = useState<string | null>(null);
+  const [crateFilterHarmonicOnly, setCrateFilterHarmonicOnly] = useState(false);
+  const [hoveredHarmonicTrackId, setHoveredHarmonicTrackId] = useState<string | null>(null);
+  const crateSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [triggerMode, setTriggerMode] = useState<DjMixTriggerMode>('beats');
   const [transitionStyle, setTransitionStyle] = useState<DjTransitionStyle>('bass-swap');
@@ -2757,8 +3224,8 @@ export function DjStudioModal({
 
   const [eqA, setEqA] = useState<DjDeckEqSettings>({ ...DEFAULT_DECK_EQ });
   const [eqB, setEqB] = useState<DjDeckEqSettings>({ ...DEFAULT_DECK_EQ });
-  const [eqAAutoXover, setEqAAutoXover] = useState(true);
-  const [eqBAutoXover, setEqBAutoXover] = useState(true);
+  const [eqAXoverMode, setEqAXoverMode] = useState<DjEqCrossoverMode>('bpm');
+  const [eqBXoverMode, setEqBXoverMode] = useState<DjEqCrossoverMode>('bpm');
   const [crossfader, setCrossfader] = useState(0); // -1 Deck A, 0 center, +1 Deck B
   const [masterVolume, setMasterVolume] = useState(0.9);
   const [isMasterMuted, setIsMasterMuted] = useState(false);
@@ -2772,6 +3239,8 @@ export function DjStudioModal({
   const [deckBLoopBeats, setDeckBLoopBeats] = useState<0 | 4 | 8>(0);
   const [deckAPitchPct, setDeckAPitchPct] = useState(0); // -16 to +16
   const [deckBPitchPct, setDeckBPitchPct] = useState(0);
+  const [deckAPitchLock, setDeckAPitchLock] = useState(false); // Master Tempo (preserve key on speed/scratch shifts)
+  const [deckBPitchLock, setDeckBPitchLock] = useState(false);
 
   // Analog Vinyl Scratch state per deck
   const [deckAScratchEnabled, setDeckAScratchEnabled] = useState(true);
@@ -2855,11 +3324,17 @@ export function DjStudioModal({
   const [limiterReleaseSec, setLimiterReleaseSec] = useState<number>(0.08);
   const [limiterPeakResetNonce, setLimiterPeakResetNonce] = useState(0);
 
-  // DJ Tap Tempo & Last-5 Session BPM Log state
+  // DJ Tap Tempo & Long-Session BPM History state
   const [tapTempoBpm, setTapTempoBpm] = useState<number | null>(null);
   const [tapTempoCount, setTapTempoCount] = useState(0);
   const [tapPulseFlash, setTapPulseFlash] = useState(false);
   const [tapBpmHistory, setTapBpmHistory] = useState<DjTapBpmLogEntry[]>([]);
+  const [tapHistoryScope, setTapHistoryScope] = useState<'session' | 'recent'>('session');
+
+  // Beat-Synced Audible Metronome Click Track state
+  const [metronomeEnabled, setMetronomeEnabled] = useState(false);
+  const [metronomeVolume, setMetronomeVolume] = useState(0.7);
+  const [metronomeAccentDownbeat, setMetronomeAccentDownbeat] = useState(true);
 
   // One-Shot BPM-Quantized Sampler Deck state
   const [samplerPads, setSamplerPads] = useState<SamplerPadData[]>(() =>
@@ -2882,6 +3357,134 @@ export function DjStudioModal({
   const [deckVisualizerTintMode, setDeckVisualizerTintMode] = useState<'deck-accent' | 'studio'>(
     'deck-accent'
   );
+
+  // Beat Separator & Unique Beat Lab state
+  const [beatSepDeck, setBeatSepDeck] = useState<'A' | 'B'>('A');
+  const [beatSepStemsByTrack, setBeatSepStemsByTrack] = useState<
+    Record<string, SeparatedAudioStems>
+  >({});
+  const [isSeparatingBeats, setIsSeparatingBeats] = useState(false);
+  const [beatSepProgress, setBeatSepProgress] = useState<{ pct: number; stage: string } | null>(
+    null
+  );
+  const [stemMelodicGain, setStemMelodicGain] = useState(1.0);
+  const [stemOrigBeatsGain, setStemOrigBeatsGain] = useState(0.0);
+  const [stemNewBeatsGain, setStemNewBeatsGain] = useState(1.0);
+  const [uniqueBeatKit, setUniqueBeatKit] = useState<UniqueBeatKitId>('afro-log');
+  const [uniqueBeatPreset, setUniqueBeatPreset] = useState<UniqueBeatPresetId | 'custom'>(
+    'afro-bounce'
+  );
+  const [uniqueBeatPattern, setUniqueBeatPattern] = useState<UniqueBeatPattern>(() =>
+    cloneBeatPattern(UNIQUE_BEAT_PRESETS[0].pattern)
+  );
+  const [uniqueBeatSwing, setUniqueBeatSwing] = useState(UNIQUE_BEAT_PRESETS[0].swing);
+  const [isBeatSwapPlaying, setIsBeatSwapPlaying] = useState(false);
+  const [beatSwapPlayStep, setBeatSwapPlayStep] = useState<number | null>(null);
+  const [beatSwapPlayheadSec, setBeatSwapPlayheadSec] = useState(0);
+  const [isBouncingBeatSwap, setIsBouncingBeatSwap] = useState(false);
+  const beatSwapLabRef = useRef<HTMLDivElement | null>(null);
+  const stemMelodicGainRef = useRef(stemMelodicGain);
+  const stemOrigBeatsGainRef = useRef(stemOrigBeatsGain);
+  const stemNewBeatsGainRef = useRef(stemNewBeatsGain);
+  const uniqueBeatKitRef = useRef(uniqueBeatKit);
+  const uniqueBeatPatternRef = useRef(uniqueBeatPattern);
+  const uniqueBeatSwingRef = useRef(uniqueBeatSwing);
+  const beatSwapPlaybackRef = useRef<{
+    melSource: AudioBufferSourceNode;
+    beatsSource: AudioBufferSourceNode;
+    melGain: GainNode;
+    origGain: GainNode;
+    newBus: GainNode;
+    schedulerTimerId: number;
+    startedCtxTime: number;
+    startOffsetSec: number;
+    durationSec: number;
+    steps: BeatGridStepTiming[];
+    nextStepPtr: number;
+    camelotKey?: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    stemMelodicGainRef.current = stemMelodicGain;
+    if (beatSwapPlaybackRef.current) {
+      beatSwapPlaybackRef.current.melGain.gain.setTargetAtTime(
+        stemMelodicGain,
+        beatSwapPlaybackRef.current.melGain.context.currentTime,
+        0.02
+      );
+    }
+  }, [stemMelodicGain]);
+
+  useEffect(() => {
+    stemOrigBeatsGainRef.current = stemOrigBeatsGain;
+    if (beatSwapPlaybackRef.current) {
+      beatSwapPlaybackRef.current.origGain.gain.setTargetAtTime(
+        stemOrigBeatsGain,
+        beatSwapPlaybackRef.current.origGain.context.currentTime,
+        0.02
+      );
+    }
+  }, [stemOrigBeatsGain]);
+
+  useEffect(() => {
+    stemNewBeatsGainRef.current = stemNewBeatsGain;
+    if (beatSwapPlaybackRef.current) {
+      beatSwapPlaybackRef.current.newBus.gain.setTargetAtTime(
+        stemNewBeatsGain,
+        beatSwapPlaybackRef.current.newBus.context.currentTime,
+        0.02
+      );
+    }
+  }, [stemNewBeatsGain]);
+
+  useEffect(() => {
+    uniqueBeatKitRef.current = uniqueBeatKit;
+  }, [uniqueBeatKit]);
+
+  useEffect(() => {
+    uniqueBeatPatternRef.current = uniqueBeatPattern;
+  }, [uniqueBeatPattern]);
+
+  useEffect(() => {
+    uniqueBeatSwingRef.current = uniqueBeatSwing;
+  }, [uniqueBeatSwing]);
+
+  // AI 4-Stem Source Splitter & Mixer Deck Fader Mapping state
+  const [sourceStemDeck, setSourceStemDeck] = useState<'A' | 'B'>('A');
+  const [sourceStemsByTrack, setSourceStemsByTrack] = useState<
+    Record<string, SourceStemBuffers>
+  >({});
+  const [isSeparatingSourceStems, setIsSeparatingSourceStems] = useState(false);
+  const [sourceStemProgress, setSourceStemProgress] = useState<{
+    pct: number;
+    stage: string;
+  } | null>(null);
+  const [deckAVolume, setDeckAVolume] = useState(1.0);
+  const [deckBVolume, setDeckBVolume] = useState(1.0);
+  const [deckAStemRoutingEnabled, setDeckAStemRoutingEnabled] = useState(true);
+  const [deckBStemRoutingEnabled, setDeckBStemRoutingEnabled] = useState(true);
+  const [deckAStemRouting, setDeckAStemRouting] = useState<DeckStemRoutingState>(() =>
+    createDefaultDeckStemRouting('eq-3band')
+  );
+  const [deckBStemRouting, setDeckBStemRouting] = useState<DeckStemRoutingState>(() =>
+    createDefaultDeckStemRouting('eq-3band')
+  );
+  const [isBouncingSourceStemMix, setIsBouncingSourceStemMix] = useState(false);
+  const sourceStemLabRef = useRef<HTMLDivElement | null>(null);
+  const sourceStemsByTrackRef = useRef(sourceStemsByTrack);
+  sourceStemsByTrackRef.current = sourceStemsByTrack;
+  const deckAVolumeRef = useRef(deckAVolume);
+  deckAVolumeRef.current = deckAVolume;
+  const deckBVolumeRef = useRef(deckBVolume);
+  deckBVolumeRef.current = deckBVolume;
+  const deckAStemRoutingEnabledRef = useRef(deckAStemRoutingEnabled);
+  deckAStemRoutingEnabledRef.current = deckAStemRoutingEnabled;
+  const deckBStemRoutingEnabledRef = useRef(deckBStemRoutingEnabled);
+  deckBStemRoutingEnabledRef.current = deckBStemRoutingEnabled;
+  const deckAStemRoutingRef = useRef(deckAStemRouting);
+  deckAStemRoutingRef.current = deckAStemRouting;
+  const deckBStemRoutingRef = useRef(deckBStemRouting);
+  deckBStemRoutingRef.current = deckBStemRouting;
 
   // DOM & WebAudio Refs
   const deckAInputRef = useRef<HTMLInputElement | null>(null);
@@ -2967,12 +3570,26 @@ export function DjStudioModal({
       beatGridGlowSubscribersRef.current.delete(fn);
     };
   }, []);
+  const metronomeEnabledRef = useRef(metronomeEnabled);
+  metronomeEnabledRef.current = metronomeEnabled;
+  const metronomeVolumeRef = useRef(metronomeVolume);
+  metronomeVolumeRef.current = metronomeVolume;
+  const metronomeAccentDownbeatRef = useRef(metronomeAccentDownbeat);
+  metronomeAccentDownbeatRef.current = metronomeAccentDownbeat;
+  const metronomeGainRef = useRef<GainNode | null>(null);
+  const metronomeTimerRef = useRef<number | null>(null);
+  const lastScheduledMetronomeAudioTimeRef = useRef(-1);
+  const freewheelBeatAudioTimeRef = useRef(-1);
+  const freewheelBeatIdxRef = useRef(0);
+  const metronomeBtnBeatLedRef = useRef<HTMLSpanElement | null>(null);
+  const metronomeMixerBeatPipsRef = useRef<Array<HTMLSpanElement | null>>([null, null, null, null]);
   const offlineSetAnalyzerRef = useRef<OfflineAudioAnalyzer | null>(null);
   const deckAOfflineAnalyzerRef = useRef<OfflineAudioAnalyzer | null>(null);
   const deckBOfflineAnalyzerRef = useRef<OfflineAudioAnalyzer | null>(null);
   const deckAOfflineBeatTrackerRef = useRef<OfflineLowPassBeatTracker | null>(null);
   const deckBOfflineBeatTrackerRef = useRef<OfflineLowPassBeatTracker | null>(null);
   const tapSamplesRef = useRef<TapSample[]>([]);
+  const tapTempoPanelRef = useRef<HTMLDivElement | null>(null);
   const tapResetTimerRef = useRef<number | null>(null);
   const tapPulseTimerRef = useRef<number | null>(null);
   const tapSequenceIdRef = useRef<string>('');
@@ -3037,6 +3654,19 @@ export function DjStudioModal({
     () => crate.find((t) => t.id === deckBTrackId) ?? null,
     [crate, deckBTrackId]
   );
+
+  useEffect(() => {
+    if (beatSepDeck === 'A' && !deckATrack && deckBTrack) {
+      setBeatSepDeck('B');
+    } else if (beatSepDeck === 'B' && !deckBTrack && deckATrack) {
+      setBeatSepDeck('A');
+    }
+    if (sourceStemDeck === 'A' && !deckATrack && deckBTrack) {
+      setSourceStemDeck('B');
+    } else if (sourceStemDeck === 'B' && !deckBTrack && deckATrack) {
+      setSourceStemDeck('A');
+    }
+  }, [beatSepDeck, deckATrack, deckBTrack, sourceStemDeck]);
 
   // Prepare per-deck offline spectral & beat trackers when tracks load (for Auto-Mix pre-fader monitoring)
   useEffect(() => {
@@ -3126,6 +3756,20 @@ export function DjStudioModal({
   deckASlipModeRef.current = deckASlipMode;
   const deckBSlipModeRef = useRef(deckBSlipMode);
   deckBSlipModeRef.current = deckBSlipMode;
+  const deckAPitchLockRef = useRef(deckAPitchLock);
+  deckAPitchLockRef.current = deckAPitchLock;
+  const deckBPitchLockRef = useRef(deckBPitchLock);
+  deckBPitchLockRef.current = deckBPitchLock;
+  const syncToBeatGridRef = useRef(syncToBeatGrid);
+  syncToBeatGridRef.current = syncToBeatGrid;
+  const deckATransientSeekRef = useRef(deckATransientSeek);
+  deckATransientSeekRef.current = deckATransientSeek;
+  const deckBTransientSeekRef = useRef(deckBTransientSeek);
+  deckBTransientSeekRef.current = deckBTransientSeek;
+  const deckALoopBeatsRef = useRef(deckALoopBeats);
+  deckALoopBeatsRef.current = deckALoopBeats;
+  const deckBLoopBeatsRef = useRef(deckBLoopBeats);
+  deckBLoopBeatsRef.current = deckBLoopBeats;
   const scratchStartingRef = useRef<{ A: boolean; B: boolean }>({ A: false, B: false });
   const scratchReleaseQueuedRef = useRef<{ A: boolean; B: boolean }>({ A: false, B: false });
   const scratchPendingMoveRef = useRef<{
@@ -3223,6 +3867,113 @@ export function DjStudioModal({
     [deckBPitchPct, deckBTime, deckBTrack]
   );
 
+  const livePhaseComparison = useMemo(() => {
+    if (!deckATrack || !deckBTrack) return null;
+    if (phaseAlignScopeMode === 'live' && phaseComparison) return phaseComparison;
+    return computeBeatMatchPhaseComparison(
+      deckATrack,
+      deckATime,
+      Math.max(0.7, Math.min(1.35, 1 + deckAPitchPct / 100)),
+      deckBTrack,
+      deckBTime,
+      Math.max(0.7, Math.min(1.35, 1 + deckBPitchPct / 100))
+    );
+  }, [
+    deckAPitchPct,
+    deckATime,
+    deckATrack,
+    deckBPitchPct,
+    deckBTime,
+    deckBTrack,
+    phaseAlignScopeMode,
+    phaseComparison,
+  ]);
+
+  const activeMasterDeck: 'A' | 'B' =
+    deckBTrack &&
+    ((deckBPlaying && (!deckAPlaying || crossfader > 0.35)) ||
+      (!deckAPlaying && !deckBPlaying && crossfader > 0.65))
+      ? 'B'
+      : 'A';
+
+  const deckAPhaseAlignment = useMemo<DeckPhaseAlignmentInfo | null>(() => {
+    if (!deckATrack) return null;
+    if (deckBTrack && livePhaseComparison) {
+      if (activeMasterDeck === 'A') {
+        const pairLocked = livePhaseComparison.status === 'locked';
+        return {
+          offsetMs: 0,
+          beatDelta: 0,
+          status: livePhaseComparison.status,
+          referenceLabel: 'Master Grid',
+          isMasterDeck: true,
+          isPairMatched: pairLocked,
+        };
+      }
+      const offsetMs = -livePhaseComparison.phaseOffsetMs;
+      const beatDelta = -livePhaseComparison.beatPhaseDelta;
+      return {
+        offsetMs,
+        beatDelta,
+        status: livePhaseComparison.status,
+        referenceLabel: 'vs Master B',
+        isMasterDeck: false,
+        isPairMatched: livePhaseComparison.status === 'locked',
+      };
+    }
+    const singleMs = deckAPlaying ? 0 : deckAPhaseInfo?.phaseMs ?? 0;
+    const singleBeat = deckAPlaying ? 0 : deckAPhaseInfo?.nearestBeatOffset ?? 0;
+    const absMs = Math.abs(singleMs);
+    const status: DeckPhaseAlignmentInfo['status'] =
+      absMs <= 10 ? 'locked' : absMs <= 32 ? 'drifting' : 'misaligned';
+    return {
+      offsetMs: singleMs,
+      beatDelta: singleBeat,
+      status,
+      referenceLabel: deckAPlaying ? 'Master Grid' : 'vs Beat Grid',
+      isMasterDeck: deckAPlaying,
+      isPairMatched: status === 'locked',
+    };
+  }, [activeMasterDeck, deckAPhaseInfo, deckAPlaying, deckATrack, deckBTrack, livePhaseComparison]);
+
+  const deckBPhaseAlignment = useMemo<DeckPhaseAlignmentInfo | null>(() => {
+    if (!deckBTrack) return null;
+    if (deckATrack && livePhaseComparison) {
+      if (activeMasterDeck === 'B') {
+        const pairLocked = livePhaseComparison.status === 'locked';
+        return {
+          offsetMs: 0,
+          beatDelta: 0,
+          status: livePhaseComparison.status,
+          referenceLabel: 'Master Grid',
+          isMasterDeck: true,
+          isPairMatched: pairLocked,
+        };
+      }
+      return {
+        offsetMs: livePhaseComparison.phaseOffsetMs,
+        beatDelta: livePhaseComparison.beatPhaseDelta,
+        status: livePhaseComparison.status,
+        referenceLabel: 'vs Master A',
+        isMasterDeck: false,
+        isPairMatched: livePhaseComparison.status === 'locked',
+      };
+    }
+    const singleMs = deckBPlaying ? 0 : deckBPhaseInfo?.phaseMs ?? 0;
+    const singleBeat = deckBPlaying ? 0 : deckBPhaseInfo?.nearestBeatOffset ?? 0;
+    const absMs = Math.abs(singleMs);
+    const status: DeckPhaseAlignmentInfo['status'] =
+      absMs <= 10 ? 'locked' : absMs <= 32 ? 'drifting' : 'misaligned';
+    return {
+      offsetMs: singleMs,
+      beatDelta: singleBeat,
+      status,
+      referenceLabel: deckBPlaying ? 'Master Grid' : 'vs Beat Grid',
+      isMasterDeck: deckBPlaying,
+      isPairMatched: status === 'locked',
+    };
+  }, [activeMasterDeck, deckATrack, deckBPhaseInfo, deckBPlaying, deckBTrack, livePhaseComparison]);
+
   const harmonicComparison = useMemo(
     () => evaluateHarmonicCompatibility(deckATrack?.camelotKey, deckBTrack?.camelotKey),
     [deckATrack?.camelotKey, deckBTrack?.camelotKey]
@@ -3232,6 +3983,74 @@ export function DjStudioModal({
     () => getCompatibleCamelotKeys(deckATrack?.camelotKey),
     [deckATrack?.camelotKey]
   );
+
+  const activeHarmonicSource = useMemo<{
+    deck: 'A' | 'B';
+    track: DjTrackAsset;
+    isLivePlaying: boolean;
+  } | null>(() => {
+    if (deckAPlaying && deckATrack && !(deckBPlaying && deckBTrack && crossfader > 0.35)) {
+      return { deck: 'A', track: deckATrack, isLivePlaying: true };
+    }
+    if (deckBPlaying && deckBTrack) {
+      return { deck: 'B', track: deckBTrack, isLivePlaying: true };
+    }
+    if (deckAPlaying && deckATrack) {
+      return { deck: 'A', track: deckATrack, isLivePlaying: true };
+    }
+    if (crossfader > 0.35 && deckBTrack) {
+      return { deck: 'B', track: deckBTrack, isLivePlaying: false };
+    }
+    if (deckATrack) {
+      return { deck: 'A', track: deckATrack, isLivePlaying: false };
+    }
+    if (deckBTrack) {
+      return { deck: 'B', track: deckBTrack, isLivePlaying: false };
+    }
+    return null;
+  }, [crossfader, deckAPlaying, deckATrack, deckBPlaying, deckBTrack]);
+
+  const crateHarmonicMatchMap = useMemo(() => {
+    const map = new Map<string, HarmonicCompatibilityResult>();
+    if (!activeHarmonicSource?.track.camelotKey) return map;
+    const srcTrack = activeHarmonicSource.track;
+    for (const item of crate) {
+      if (item.id === srcTrack.id || !item.camelotKey) continue;
+      const compat = evaluateHarmonicCompatibility(srcTrack.camelotKey, item.camelotKey);
+      if (compat.isCompatible) {
+        map.set(item.id, compat);
+      }
+    }
+    return map;
+  }, [activeHarmonicSource, crate]);
+
+  const sortedHarmonicCrateMatches = useMemo<HarmonicCrateMatchPreview[]>(() => {
+    if (!activeHarmonicSource?.track.camelotKey) return [];
+    const srcBpm = getEffectiveBpm(activeHarmonicSource.track);
+    const items: Array<{ preview: HarmonicCrateMatchPreview; score: number; bpmDiff: number }> = [];
+    for (const item of crate) {
+      const compat = crateHarmonicMatchMap.get(item.id);
+      if (!compat || !item.camelotKey) continue;
+      const bpm = getEffectiveBpm(item);
+      items.push({
+        score: compat.score,
+        bpmDiff: Math.abs(bpm - srcBpm),
+        preview: {
+          trackId: item.id,
+          title: item.title,
+          camelotKey: item.camelotKey,
+          musicalKey: item.musicalKey,
+          bpm,
+          label: compat.label,
+          accentHex: compat.accentHex,
+          loadedOnDeck:
+            item.id === deckATrackId ? 'A' : item.id === deckBTrackId ? 'B' : null,
+        },
+      });
+    }
+    items.sort((a, b) => b.score - a.score || a.bpmDiff - b.bpmDiff);
+    return items.map((entry) => entry.preview);
+  }, [activeHarmonicSource, crate, crateHarmonicMatchMap, deckATrackId, deckBTrackId]);
 
   const lastDragLiveRestartMsRef = useRef(0);
 
@@ -3249,6 +4068,49 @@ export function DjStudioModal({
           // ignore
         }
         chain.scratchSession = null;
+      }
+      if (chain.pitchLockSession) {
+        try {
+          chain.pitchLockSession.dispose();
+        } catch {
+          // ignore
+        }
+        chain.pitchLockSession = null;
+      }
+      if (chain.stemPitchLockSessions) {
+        for (const sess of Object.values(chain.stemPitchLockSessions)) {
+          if (!sess) continue;
+          try {
+            sess.dispose();
+          } catch {
+            // ignore
+          }
+        }
+        chain.stemPitchLockSessions = {};
+      }
+      if (chain.stemSources) {
+        for (const stemSrc of Object.values(chain.stemSources)) {
+          if (!stemSrc) continue;
+          try {
+            stemSrc.onended = null;
+            stemSrc.stop();
+            stemSrc.disconnect();
+          } catch {
+            // ignore stopped stem source
+          }
+        }
+        chain.stemSources = {};
+      }
+      if (chain.stemGains) {
+        for (const stemGain of Object.values(chain.stemGains)) {
+          if (!stemGain) continue;
+          try {
+            stemGain.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        chain.stemGains = {};
       }
       if (chain.source) {
         try {
@@ -3301,6 +4163,55 @@ export function DjStudioModal({
       setDeckBScratchRate(null);
     }
   }, []);
+
+  const handleQuickLoadHarmonicMatch = useCallback(
+    (trackId: string, targetDeck: 'A' | 'B') => {
+      const candidate = crate.find((t) => t.id === trackId);
+      if (!candidate) return;
+      stopDeckChain(targetDeck);
+      if (targetDeck === 'A') {
+        setDeckATrackId(candidate.id);
+        setDeckATime(0);
+        setDeckAOutTime(candidate.recommendedOutTime);
+      } else {
+        setDeckBTrackId(candidate.id);
+        setDeckBTime(0);
+        setDeckBInTime(0);
+      }
+    },
+    [crate, stopDeckChain]
+  );
+
+  const handleFocusLibraryHarmonicMatches = useCallback(() => {
+    setCrateFilterHarmonicOnly(true);
+    crateSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, []);
+
+  const harmonicLibraryCuePayload = useMemo<HarmonicWaveformLibraryCue | null>(() => {
+    if (!activeHarmonicSource?.track.camelotKey) return null;
+    return {
+      sourceDeck: activeHarmonicSource.deck,
+      isLivePlaying: activeHarmonicSource.isLivePlaying,
+      sourceCamelotKey: activeHarmonicSource.track.camelotKey,
+      compatibleCamelotKeys: getCompatibleCamelotKeys(activeHarmonicSource.track.camelotKey),
+      matches: sortedHarmonicCrateMatches,
+      hoveredTrackId: hoveredHarmonicTrackId,
+      onHoverTrack: setHoveredHarmonicTrackId,
+      onQuickLoadTrack: handleQuickLoadHarmonicMatch,
+      onFocusLibraryMatches: handleFocusLibraryHarmonicMatches,
+    };
+  }, [
+    activeHarmonicSource,
+    handleFocusLibraryHarmonicMatches,
+    handleQuickLoadHarmonicMatch,
+    hoveredHarmonicTrackId,
+    sortedHarmonicCrateMatches,
+  ]);
+
+  const deckAHarmonicLibraryCue =
+    activeHarmonicSource?.deck === 'A' ? harmonicLibraryCuePayload : null;
+  const deckBHarmonicLibraryCue =
+    activeHarmonicSource?.deck === 'B' ? harmonicLibraryCuePayload : null;
 
   const stopAutoSetPlayback = useCallback(() => {
     if (autoSetSourceRef.current) {
@@ -3366,6 +4277,37 @@ export function DjStudioModal({
     setSamplerPadPlayingState({});
   }, []);
 
+  const stopBeatSwapPreview = useCallback(() => {
+    const active = beatSwapPlaybackRef.current;
+    if (active) {
+      window.clearInterval(active.schedulerTimerId);
+      try {
+        active.melSource.onended = null;
+        active.melSource.stop();
+        active.melSource.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        active.beatsSource.onended = null;
+        active.beatsSource.stop();
+        active.beatsSource.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        active.melGain.disconnect();
+        active.origGain.disconnect();
+        active.newBus.disconnect();
+      } catch {
+        // ignore
+      }
+      beatSwapPlaybackRef.current = null;
+    }
+    setIsBeatSwapPlaying(false);
+    setBeatSwapPlayStep(null);
+  }, []);
+
   const stopAllDjPlayback = useCallback(() => {
     stopDeckChain('A');
     stopDeckChain('B');
@@ -3373,9 +4315,11 @@ export function DjStudioModal({
     stopTransitionPreviewPlayback();
     stopLoopDeckPlayback();
     stopAllSamplerVoices();
+    stopBeatSwapPreview();
   }, [
     stopAllSamplerVoices,
     stopAutoSetPlayback,
+    stopBeatSwapPreview,
     stopDeckChain,
     stopLoopDeckPlayback,
     stopTransitionPreviewPlayback,
@@ -3727,6 +4671,284 @@ export function DjStudioModal({
     return { ctx, master: fxRackRef.current.inputBus };
   }, [ensureAudioContext, isMasterMuted, masterVolume]);
 
+  const handleSeparateDeckBeats = useCallback(
+    async (targetDeck?: 'A' | 'B') => {
+      const deck = targetDeck ?? beatSepDeck;
+      if (targetDeck) setBeatSepDeck(targetDeck);
+      const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+      if (!track || isSeparatingBeats) return;
+
+      stopBeatSwapPreview();
+      setIsSeparatingBeats(true);
+      setBeatSepProgress({ pct: 2, stage: `Separating ${track.title}...` });
+
+      try {
+        const bus = await ensureMasterBus();
+        const ctx = bus?.ctx ?? (await ensureAudioContext());
+        if (!ctx) {
+          throw new Error('Audio engine could not initialize for beat separation.');
+        }
+        const stems = await separateAudioAndBeats(ctx, track.audioBuffer, {
+          trackId: track.id,
+          trackTitle: track.title,
+          separationTightness: 2.25,
+          onProgress: (pct, stage) => {
+            setBeatSepProgress({ pct, stage });
+          },
+        });
+        setBeatSepStemsByTrack((prev) => ({ ...prev, [track.id]: stems }));
+        setStemMelodicGain(1.0);
+        setStemOrigBeatsGain(0.0);
+        setStemNewBeatsGain(1.0);
+        setStatusMessage(
+          `Separated "${track.title}" into Vocals/Melody Audio and Original Beats — pick a unique beat kit to layer or replace.`
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to separate audio and beats.');
+      } finally {
+        setIsSeparatingBeats(false);
+        setBeatSepProgress(null);
+      }
+    },
+    [beatSepDeck, ensureAudioContext, ensureMasterBus, isSeparatingBeats, stopBeatSwapPreview]
+  );
+
+  const handleToggleBeatSwapPreview = useCallback(async () => {
+    if (beatSwapPlaybackRef.current) {
+      stopBeatSwapPreview();
+      return;
+    }
+
+    const deck = beatSepDeck;
+    const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+    if (!track) return;
+    const stems = beatSepStemsByTrack[track.id];
+    if (!stems) return;
+
+    stopDeckChain('A');
+    stopDeckChain('B');
+    stopAutoSetPlayback();
+    stopTransitionPreviewPlayback();
+
+    const bus = await ensureMasterBus();
+    if (!bus) return;
+    const { ctx, master } = bus;
+
+    const rawOffset = deck === 'A' ? deckATimeRef.current : deckBTimeRef.current;
+    const startOffset =
+      rawOffset >= stems.duration - 1.5 || rawOffset < 0 ? 0 : rawOffset;
+
+    const effectiveBpm = getEffectiveBpm(track);
+    const beatList = getEffectiveBeatGridPoints(track).map((p) => p.timeSec);
+    const allSteps = buildTrackSequencerSteps({
+      durationSec: stems.duration,
+      bpm: effectiveBpm,
+      beatTimes: beatList,
+      swing: uniqueBeatSwingRef.current,
+    });
+    let firstPtr = 0;
+    while (firstPtr < allSteps.length && allSteps[firstPtr].timeSec < startOffset - 0.01) {
+      firstPtr++;
+    }
+
+    const melSource = ctx.createBufferSource();
+    melSource.buffer = stems.melodicBuffer;
+    const beatsSource = ctx.createBufferSource();
+    beatsSource.buffer = stems.beatsBuffer;
+
+    const melGain = ctx.createGain();
+    melGain.gain.value = stemMelodicGainRef.current;
+    const origGain = ctx.createGain();
+    origGain.gain.value = stemOrigBeatsGainRef.current;
+    const newBus = ctx.createGain();
+    newBus.gain.value = stemNewBeatsGainRef.current;
+
+    melSource.connect(melGain);
+    beatsSource.connect(origGain);
+    melGain.connect(master);
+    origGain.connect(master);
+    newBus.connect(master);
+
+    const startCtxTime = ctx.currentTime + 0.03;
+    melSource.start(startCtxTime, startOffset);
+    beatsSource.start(startCtxTime, startOffset);
+
+    const lanes: UniqueBeatLaneId[] = ['kick', 'snare', 'hat', 'accent'];
+    const scheduleTick = () => {
+      const state = beatSwapPlaybackRef.current;
+      if (!state) return;
+      const elapsed = Math.max(0, ctx.currentTime - state.startedCtxTime);
+      const trackNow = state.startOffsetSec + elapsed;
+      setBeatSwapPlayheadSec(Math.min(state.durationSec, trackNow));
+
+      const lookaheadEnd = trackNow + 0.14;
+      while (
+        state.nextStepPtr < state.steps.length &&
+        state.steps[state.nextStepPtr].timeSec <= lookaheadEnd
+      ) {
+        const s = state.steps[state.nextStepPtr];
+        const whenCtx = state.startedCtxTime + (s.timeSec - state.startOffsetSec);
+        if (whenCtx >= ctx.currentTime - 0.02) {
+          const pat = uniqueBeatPatternRef.current;
+          const kit = uniqueBeatKitRef.current;
+          for (const lane of lanes) {
+            const vel = pat[lane][s.stepIdx] ?? 0;
+            if (vel > 0) {
+              scheduleUniqueBeatStepVoice(
+                ctx,
+                state.newBus,
+                whenCtx,
+                lane,
+                vel,
+                kit,
+                state.camelotKey
+              );
+            }
+          }
+          setBeatSwapPlayStep(s.stepIdx);
+        }
+        state.nextStepPtr++;
+      }
+
+      if (trackNow >= state.durationSec - 0.02) {
+        stopBeatSwapPreview();
+      }
+    };
+
+    const timerId = window.setInterval(scheduleTick, 24);
+    beatSwapPlaybackRef.current = {
+      melSource,
+      beatsSource,
+      melGain,
+      origGain,
+      newBus,
+      schedulerTimerId: timerId,
+      startedCtxTime: startCtxTime,
+      startOffsetSec: startOffset,
+      durationSec: stems.duration,
+      steps: allSteps,
+      nextStepPtr: firstPtr,
+      camelotKey: track.camelotKey,
+    };
+    setBeatSwapPlayheadSec(startOffset);
+    setIsBeatSwapPlaying(true);
+    scheduleTick();
+
+    melSource.onended = () => {
+      if (beatSwapPlaybackRef.current?.melSource === melSource) {
+        stopBeatSwapPreview();
+      }
+    };
+  }, [
+    beatSepDeck,
+    beatSepStemsByTrack,
+    ensureMasterBus,
+    stopAutoSetPlayback,
+    stopBeatSwapPreview,
+    stopDeckChain,
+    stopTransitionPreviewPlayback,
+  ]);
+
+  const handleBounceBeatSwap = useCallback(
+    async (mode: 'deck' | 'apply-main') => {
+      const deck = beatSepDeck;
+      const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+      if (!track || isBouncingBeatSwap) return;
+      const stems = beatSepStemsByTrack[track.id];
+      if (!stems) return;
+
+      stopBeatSwapPreview();
+      setIsBouncingBeatSwap(true);
+      try {
+        const kitMeta = UNIQUE_BEAT_KITS.find((k) => k.id === uniqueBeatKit);
+        const kitLabel = kitMeta?.name ?? 'Custom Beat';
+        const effectiveBpm = getEffectiveBpm(track);
+        const beatList = getEffectiveBeatGridPoints(track).map((p) => p.timeSec);
+
+        const rendered = await renderBeatSwappedAudioBuffer({
+          stems,
+          bpm: effectiveBpm,
+          beatTimes: beatList,
+          camelotKey: track.camelotKey,
+          melodicGain: stemMelodicGain,
+          origBeatsGain: stemOrigBeatsGain,
+          newBeatsGain: stemNewBeatsGain,
+          kitId: uniqueBeatKit,
+          pattern: uniqueBeatPattern,
+          swing: uniqueBeatSwing,
+        });
+
+        const swappedTitle = `${track.title} (${kitLabel} Beat)`;
+        const swappedAsset = analyzeDjTrackFromBuffer(
+          rendered.audioBuffer,
+          `${swappedTitle}.wav`,
+          {
+            title: swappedTitle,
+            artist: track.artist,
+            lyrics: track.lyrics,
+          }
+        );
+
+        setCrate((prev) => [swappedAsset, ...prev]);
+        stopDeckChain(deck);
+        if (deck === 'A') {
+          setDeckATrackId(swappedAsset.id);
+          setDeckATime(0);
+          setDeckAOutTime(swappedAsset.recommendedOutTime);
+        } else {
+          setDeckBTrackId(swappedAsset.id);
+          setDeckBTime(0);
+          setDeckBInTime(0);
+        }
+
+        if (mode === 'apply-main') {
+          await onApplyDjMix({
+            audioBuffer: rendered.audioBuffer,
+            wavBlob: rendered.wavBlob,
+            duration: rendered.audioBuffer.duration,
+            waveformPeaks: rendered.waveformPeaks,
+            mergedLyrics:
+              currentLyricsRef.current.length > 0
+                ? currentLyricsRef.current
+                : track.lyrics,
+            videoResolver: null,
+            trackTitle: swappedTitle,
+            trimStart: 0,
+            trimEnd: rendered.audioBuffer.duration,
+            action: 'apply',
+          });
+          setStatusMessage(
+            `Applied "${swappedTitle}" to Main Studio Audio & loaded onto Deck ${deck}.`
+          );
+        } else {
+          setStatusMessage(
+            `Bounced "${swappedTitle}" to DJ Crate and loaded onto Deck ${deck}.`
+          );
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Failed to bounce beat-swapped audio.'
+        );
+      } finally {
+        setIsBouncingBeatSwap(false);
+      }
+    },
+    [
+      beatSepDeck,
+      beatSepStemsByTrack,
+      isBouncingBeatSwap,
+      onApplyDjMix,
+      stemMelodicGain,
+      stemNewBeatsGain,
+      stemOrigBeatsGain,
+      stopBeatSwapPreview,
+      stopDeckChain,
+      uniqueBeatKit,
+      uniqueBeatPattern,
+      uniqueBeatSwing,
+    ]
+  );
+
   // Helper: compute crossfade gain for Deck A & B using equal-power curve
   const getCrossfadeGains = useCallback((xfade: number) => {
     const t = (Math.max(-1, Math.min(1, xfade)) + 1) * 0.5; // 0 = A, 1 = B
@@ -3736,7 +4958,7 @@ export function DjStudioModal({
     };
   }, []);
 
-  // Sync live EQ, Filter, Crossfader & Pitch changes directly to active WebAudio nodes
+  // Sync live EQ, Filter, Crossfader, Pitch & Source Stem Fader Mappings directly to active WebAudio nodes
   useEffect(() => {
     const { gainA, gainB } = getCrossfadeGains(crossfader);
     const applyEq = (
@@ -3744,18 +4966,50 @@ export function DjStudioModal({
       eq: DjDeckEqSettings,
       xfadeGain: number,
       pitchPct: number,
-      track: DjTrackAsset | null
+      track: DjTrackAsset | null,
+      deckVol: number,
+      stemRouting: DeckStemRoutingState
     ) => {
       if (!chain) return;
       const now = chain.lowEq.context.currentTime;
+      const stemActive = chain.stemPlaybackActive;
+      const stemTypes: SourceStemType[] = ['drums', 'bass', 'vocals', 'melodic'];
+
+      // When stems are mapped to a 3-band EQ fader, repurpose that fader strictly as a Neural Stem Level Fader
+      const lowMapped = stemActive && stemTypes.some((s) => stemRouting[s].mappedTarget === 'eq-low');
+      const midMapped = stemActive && stemTypes.some((s) => stemRouting[s].mappedTarget === 'eq-mid');
+      const highMapped = stemActive && stemTypes.some((s) => stemRouting[s].mappedTarget === 'eq-high');
+
       chain.lowEq.frequency.setTargetAtTime(eq.lowCrossoverHz ?? 230, now, 0.025);
-      chain.lowEq.gain.setTargetAtTime(eq.lowGainDb, now, 0.02);
+      chain.lowEq.gain.setTargetAtTime(lowMapped ? 0 : eq.lowGainDb, now, 0.02);
       chain.midEq.frequency.setTargetAtTime(eq.midCenterHz ?? 1100, now, 0.025);
-      chain.midEq.gain.setTargetAtTime(eq.midGainDb, now, 0.02);
+      chain.midEq.gain.setTargetAtTime(midMapped ? 0 : eq.midGainDb, now, 0.02);
       chain.highEq.frequency.setTargetAtTime(eq.highCrossoverHz ?? 4000, now, 0.025);
-      chain.highEq.gain.setTargetAtTime(eq.highGainDb, now, 0.02);
-      chain.trimGain.gain.setTargetAtTime(eq.trimGain, now, 0.02);
+      chain.highEq.gain.setTargetAtTime(highMapped ? 0 : eq.highGainDb, now, 0.02);
+
+      // When multi-stem routing is active, per-stem effective gain handles deck channel fader so independent-pinned stems stay active
+      chain.trimGain.gain.setTargetAtTime(
+        stemActive ? eq.trimGain : eq.trimGain * deckVol,
+        now,
+        0.02
+      );
       chain.crossfadeGain.gain.setTargetAtTime(xfadeGain, now, 0.02);
+
+      if (stemActive) {
+        const stemGainsMap = resolveDeckStemEffectiveGains({
+          routing: stemRouting,
+          deckChannelFader: deckVol,
+          eqLowDb: eq.lowGainDb,
+          eqMidDb: eq.midGainDb,
+          eqHighDb: eq.highGainDb,
+        });
+        for (const s of stemTypes) {
+          const gNode = chain.stemGains[s];
+          if (gNode) {
+            gNode.gain.setTargetAtTime(stemGainsMap[s], now, 0.02);
+          }
+        }
+      }
 
       if (Math.abs(eq.filterSweep) < 0.03) {
         chain.sweepFilter.type = 'allpass';
@@ -3775,42 +5029,111 @@ export function DjStudioModal({
       }
 
       const rate = Math.max(0.7, Math.min(1.35, 1 + pitchPct / 100));
+      const isDeckA = chain === deckAChainRef.current;
+      const isPitchLocked = isDeckA ? deckAPitchLockRef.current : deckBPitchLockRef.current;
       chain.playbackRate = rate;
       chain.analyser.smoothingTimeConstant = Math.max(0.05, Math.min(0.95, settings.smoothing));
-      if (chain.source) {
-        chain.source.playbackRate.setTargetAtTime(rate, now, 0.02);
-        if (chain.loopBeats > 0 && track) {
-          const beatSec = 60 / Math.max(40, getEffectiveBpm(track));
-          chain.source.loop = true;
-          chain.source.loopStart = Math.max(0, chain.offsetSec);
-          chain.source.loopEnd = Math.min(
-            track.duration,
-            chain.offsetSec + beatSec * chain.loopBeats
-          );
-        } else {
-          chain.source.loop = false;
+
+      if (stemActive) {
+        for (const stemSrc of Object.values(chain.stemSources)) {
+          if (!stemSrc) continue;
+          stemSrc.playbackRate.setTargetAtTime(rate, now, 0.02);
+          if (chain.loopBeats > 0 && track) {
+            const beatSec = 60 / Math.max(40, getEffectiveBpm(track));
+            stemSrc.loop = true;
+            stemSrc.loopStart = Math.max(0, chain.offsetSec);
+            stemSrc.loopEnd = Math.min(
+              track.duration,
+              chain.offsetSec + beatSec * chain.loopBeats
+            );
+          } else {
+            stemSrc.loop = false;
+          }
+        }
+        const hasLoop = chain.loopBeats > 0 && Boolean(track);
+        const loopStartSec = hasLoop ? Math.max(0, chain.offsetSec) : null;
+        const loopEndSec =
+          hasLoop && track
+            ? Math.min(
+                track.duration,
+                chain.offsetSec + (60 / Math.max(40, getEffectiveBpm(track))) * chain.loopBeats
+              )
+            : null;
+        for (const sess of Object.values(chain.stemPitchLockSessions)) {
+          sess?.updateLiveParams(rate, isPitchLocked, loopStartSec, loopEndSec);
+        }
+      } else {
+        if (chain.source) {
+          chain.source.playbackRate.setTargetAtTime(rate, now, 0.02);
+          if (chain.loopBeats > 0 && track) {
+            const beatSec = 60 / Math.max(40, getEffectiveBpm(track));
+            chain.source.loop = true;
+            chain.source.loopStart = Math.max(0, chain.offsetSec);
+            chain.source.loopEnd = Math.min(
+              track.duration,
+              chain.offsetSec + beatSec * chain.loopBeats
+            );
+          } else {
+            chain.source.loop = false;
+          }
+        }
+        if (chain.pitchLockSession) {
+          const hasLoop = chain.loopBeats > 0 && Boolean(track);
+          const loopStartSec = hasLoop ? Math.max(0, chain.offsetSec) : null;
+          const loopEndSec =
+            hasLoop && track
+              ? Math.min(
+                  track.duration,
+                  chain.offsetSec + (60 / Math.max(40, getEffectiveBpm(track))) * chain.loopBeats
+                )
+              : null;
+          chain.pitchLockSession.updateLiveParams(rate, isPitchLocked, loopStartSec, loopEndSec);
         }
       }
+
       if (chain.scratchSession) {
         chain.scratchSession.updateLiveParams(
           rate,
-          chain === deckAChainRef.current ? deckASlipModeRef.current : deckBSlipModeRef.current
+          isDeckA ? deckASlipModeRef.current : deckBSlipModeRef.current,
+          isPitchLocked
         );
       }
     };
 
-    applyEq(deckAChainRef.current, eqA, gainA, deckAPitchPct, deckATrack);
-    applyEq(deckBChainRef.current, eqB, gainB, deckBPitchPct, deckBTrack);
+    applyEq(
+      deckAChainRef.current,
+      eqA,
+      gainA,
+      deckAPitchPct,
+      deckATrack,
+      deckAVolume,
+      deckAStemRouting
+    );
+    applyEq(
+      deckBChainRef.current,
+      eqB,
+      gainB,
+      deckBPitchPct,
+      deckBTrack,
+      deckBVolume,
+      deckBStemRouting
+    );
   }, [
     crossfader,
     deckALoopBeats,
+    deckAPitchLock,
     deckAPitchPct,
     deckASlipMode,
+    deckAStemRouting,
     deckATrack,
+    deckAVolume,
     deckBLoopBeats,
+    deckBPitchLock,
     deckBPitchPct,
     deckBSlipMode,
+    deckBStemRouting,
     deckBTrack,
+    deckBVolume,
     eqA,
     eqB,
     getCrossfadeGains,
@@ -3829,8 +5152,15 @@ export function DjStudioModal({
   }, [deckBPitchPct, deckBTrack]);
 
   useEffect(() => {
-    if (!eqAAutoXover) return;
-    const cal = computeBpmCalibratedEqCrossovers(deckALiveBpm ?? detectedMasterBpm);
+    if (eqAXoverMode === 'manual') return;
+    const cal =
+      eqAXoverMode === 'harmonic'
+        ? computeHarmonicEqCrossovers(deckATrack?.camelotKey, {
+            bpm: deckALiveBpm ?? detectedMasterBpm,
+            pitchPct: deckAPitchPct,
+            pitchLock: deckAPitchLock,
+          })
+        : computeBpmCalibratedEqCrossovers(deckALiveBpm ?? detectedMasterBpm);
     setEqA((prev) => {
       if (
         prev.lowCrossoverHz === cal.lowCrossoverHz &&
@@ -3846,11 +5176,25 @@ export function DjStudioModal({
         highCrossoverHz: cal.highCrossoverHz,
       };
     });
-  }, [deckALiveBpm, detectedMasterBpm, eqAAutoXover]);
+  }, [
+    deckALiveBpm,
+    deckAPitchLock,
+    deckAPitchPct,
+    deckATrack?.camelotKey,
+    detectedMasterBpm,
+    eqAXoverMode,
+  ]);
 
   useEffect(() => {
-    if (!eqBAutoXover) return;
-    const cal = computeBpmCalibratedEqCrossovers(deckBLiveBpm ?? detectedMasterBpm);
+    if (eqBXoverMode === 'manual') return;
+    const cal =
+      eqBXoverMode === 'harmonic'
+        ? computeHarmonicEqCrossovers(deckBTrack?.camelotKey, {
+            bpm: deckBLiveBpm ?? detectedMasterBpm,
+            pitchPct: deckBPitchPct,
+            pitchLock: deckBPitchLock,
+          })
+        : computeBpmCalibratedEqCrossovers(deckBLiveBpm ?? detectedMasterBpm);
     setEqB((prev) => {
       if (
         prev.lowCrossoverHz === cal.lowCrossoverHz &&
@@ -3866,14 +5210,28 @@ export function DjStudioModal({
         highCrossoverHz: cal.highCrossoverHz,
       };
     });
-  }, [deckBLiveBpm, detectedMasterBpm, eqBAutoXover]);
+  }, [
+    deckBLiveBpm,
+    deckBPitchLock,
+    deckBPitchPct,
+    deckBTrack?.camelotKey,
+    detectedMasterBpm,
+    eqBXoverMode,
+  ]);
 
   const handleCalibrateDeckCrossovers = useCallback(
-    (target: 'A' | 'B' | 'both') => {
+    (target: 'A' | 'B' | 'both', mode: Exclude<DjEqCrossoverMode, 'manual'> = 'bpm') => {
       if (target === 'A' || target === 'both') {
         const bpmA = deckALiveBpm ?? detectedMasterBpm;
-        const calA = computeBpmCalibratedEqCrossovers(bpmA);
-        setEqAAutoXover(true);
+        const calA =
+          mode === 'harmonic'
+            ? computeHarmonicEqCrossovers(deckATrack?.camelotKey, {
+                bpm: bpmA,
+                pitchPct: deckAPitchPct,
+                pitchLock: deckAPitchLock,
+              })
+            : computeBpmCalibratedEqCrossovers(bpmA);
+        setEqAXoverMode(mode);
         setEqA((prev) => ({
           ...prev,
           lowCrossoverHz: calA.lowCrossoverHz,
@@ -3883,8 +5241,15 @@ export function DjStudioModal({
       }
       if (target === 'B' || target === 'both') {
         const bpmB = deckBLiveBpm ?? detectedMasterBpm;
-        const calB = computeBpmCalibratedEqCrossovers(bpmB);
-        setEqBAutoXover(true);
+        const calB =
+          mode === 'harmonic'
+            ? computeHarmonicEqCrossovers(deckBTrack?.camelotKey, {
+                bpm: bpmB,
+                pitchPct: deckBPitchPct,
+                pitchLock: deckBPitchLock,
+              })
+            : computeBpmCalibratedEqCrossovers(bpmB);
+        setEqBXoverMode(mode);
         setEqB((prev) => ({
           ...prev,
           lowCrossoverHz: calB.lowCrossoverHz,
@@ -3892,13 +5257,55 @@ export function DjStudioModal({
           highCrossoverHz: calB.highCrossoverHz,
         }));
       }
-      setStatusMessage(
-        target === 'both'
-          ? 'Auto-calibrated 3-band EQ crossover frequencies for Deck A & Deck B from detected BPM.'
-          : `Auto-calibrated Deck ${target} 3-band EQ crossovers to ${((target === 'A' ? deckALiveBpm : deckBLiveBpm) ?? detectedMasterBpm).toFixed(1)} BPM.`
-      );
+      if (mode === 'harmonic') {
+        if (target === 'both') {
+          setStatusMessage(
+            `Harmonic EQ active for both decks (${deckATrack?.camelotKey ?? '--'} & ${deckBTrack?.camelotKey ?? '--'}) — crossovers locked to Camelot keys.`
+          );
+        } else {
+          const track = target === 'A' ? deckATrack : deckBTrack;
+          const cal = computeHarmonicEqCrossovers(track?.camelotKey, {
+            bpm: (target === 'A' ? deckALiveBpm : deckBLiveBpm) ?? detectedMasterBpm,
+            pitchPct: target === 'A' ? deckAPitchPct : deckBPitchPct,
+            pitchLock: target === 'A' ? deckAPitchLock : deckBPitchLock,
+          });
+          setStatusMessage(
+            `Deck ${target} Harmonic EQ ON (${track?.camelotKey ?? 'Awaiting Key'}): crossovers tuned to ${cal.lowCrossoverHz} Hz · ${cal.midCenterHz} Hz · ${(cal.highCrossoverHz / 1000).toFixed(2)} kHz.`
+          );
+        }
+      } else {
+        setStatusMessage(
+          target === 'both'
+            ? 'Auto-calibrated 3-band EQ crossover frequencies for Deck A & Deck B from detected BPM.'
+            : `Auto-calibrated Deck ${target} 3-band EQ crossovers to ${((target === 'A' ? deckALiveBpm : deckBLiveBpm) ?? detectedMasterBpm).toFixed(1)} BPM.`
+        );
+      }
     },
-    [deckALiveBpm, deckBLiveBpm, detectedMasterBpm]
+    [
+      deckALiveBpm,
+      deckAPitchLock,
+      deckAPitchPct,
+      deckATrack,
+      deckBLiveBpm,
+      deckBPitchLock,
+      deckBPitchPct,
+      deckBTrack,
+      detectedMasterBpm,
+    ]
+  );
+
+  const handleToggleHarmonicEq = useCallback(
+    (target: 'A' | 'B' | 'both') => {
+      if (target === 'both') {
+        const bothHarmonic = eqAXoverMode === 'harmonic' && eqBXoverMode === 'harmonic';
+        handleCalibrateDeckCrossovers('both', bothHarmonic ? 'bpm' : 'harmonic');
+      } else if (target === 'A') {
+        handleCalibrateDeckCrossovers('A', eqAXoverMode === 'harmonic' ? 'bpm' : 'harmonic');
+      } else {
+        handleCalibrateDeckCrossovers('B', eqBXoverMode === 'harmonic' ? 'bpm' : 'harmonic');
+      }
+    },
+    [eqAXoverMode, eqBXoverMode, handleCalibrateDeckCrossovers]
   );
 
   useEffect(() => {
@@ -4118,6 +5525,235 @@ export function DjStudioModal({
     setActiveAiSuggestionId(null);
   }, [deckATrackId, deckBTrackId, stopTransitionPreviewPlayback]);
 
+  const ensureMetronomeBus = useCallback(async () => {
+    const ctx = await ensureAudioContext();
+    if (!ctx) return null;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    if (!metronomeGainRef.current || metronomeGainRef.current.context !== ctx) {
+      if (metronomeGainRef.current) {
+        try {
+          metronomeGainRef.current.disconnect();
+        } catch {
+          // Ignore disconnect errors on stale context
+        }
+      }
+      const g = ctx.createGain();
+      g.gain.value = metronomeEnabledRef.current ? metronomeVolumeRef.current : 0;
+      g.connect(ctx.destination);
+      metronomeGainRef.current = g;
+    }
+    return { ctx, gain: metronomeGainRef.current };
+  }, [ensureAudioContext]);
+
+  const toggleMetronome = useCallback(() => {
+    setMetronomeEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        void ensureMetronomeBus();
+      } else if (metronomeGainRef.current) {
+        const g = metronomeGainRef.current;
+        g.gain.setTargetAtTime(0, g.context.currentTime, 0.008);
+      }
+      return next;
+    });
+  }, [ensureMetronomeBus]);
+
+  useEffect(() => {
+    const g = metronomeGainRef.current;
+    if (!g) return;
+    const target = isOpen && metronomeEnabled ? metronomeVolume : 0;
+    g.gain.setTargetAtTime(target, g.context.currentTime, 0.01);
+  }, [isOpen, metronomeEnabled, metronomeVolume]);
+
+  useEffect(() => {
+    if (!isOpen || !metronomeEnabled) {
+      if (metronomeTimerRef.current !== null) {
+        window.clearInterval(metronomeTimerRef.current);
+        metronomeTimerRef.current = null;
+      }
+      freewheelBeatAudioTimeRef.current = -1;
+      lastScheduledMetronomeAudioTimeRef.current = -1;
+      if (metronomeGainRef.current) {
+        const g = metronomeGainRef.current;
+        g.gain.setTargetAtTime(0, g.context.currentTime, 0.008);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const scheduleAheadSec = 0.095;
+
+    const runMetronomeScheduler = async () => {
+      const bus = await ensureMetronomeBus();
+      if (cancelled || !bus || !metronomeEnabledRef.current) return;
+      const { ctx, gain } = bus;
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+        return;
+      }
+
+      const nowAudio = ctx.currentTime;
+      const nowPerf = performance.now();
+
+      const trySyncFromDeck = (
+        chain: LiveDeckAudioChain | null,
+        track: DjTrackAsset | null
+      ): { nextAudioTime: number; beatIdx: number; realPeriod: number } | null => {
+        if (!chain || (!chain.source && !chain.pitchLockSession) || chain.isScratching || !track) {
+          return null;
+        }
+        const rate = Math.max(0.25, chain.playbackRate || 1);
+        const rawPeriod = 60 / Math.max(40, getEffectiveBpm(track));
+        const realPeriod = rawPeriod / rate;
+        let trackPos = chain.offsetSec;
+        if (chain.pitchLockSession) {
+          trackPos = chain.pitchLockSession.getTimeSec();
+        } else {
+          const elapsed = ((nowPerf - chain.startedAtPerfMs) / 1000) * rate;
+          trackPos = chain.offsetSec + Math.max(0, elapsed);
+          if (chain.loopBeats > 0) {
+            const loopDur = rawPeriod * chain.loopBeats;
+            if (loopDur > 0.1) {
+              trackPos = chain.offsetSec + (((elapsed % loopDur) + loopDur) % loopDur);
+            }
+          }
+        }
+        const anchor = track.downbeatTimes[0] ?? track.beatTimes[0] ?? 0;
+        const beatFloat = (trackPos - anchor) / rawPeriod;
+        const nextK = Math.ceil(beatFloat - 1e-4);
+        const timeToNextSec = ((nextK - beatFloat) * rawPeriod) / rate;
+        return {
+          nextAudioTime: nowAudio + Math.max(0, timeToNextSec),
+          beatIdx: ((nextK % 4) + 4) % 4,
+          realPeriod,
+        };
+      };
+
+      const crossfadedToB =
+        crossfaderRef.current > 0.35 && deckBPlayingRef.current && Boolean(deckBTrackRef.current);
+
+      let syncSource: { nextAudioTime: number; beatIdx: number; realPeriod: number } | null = null;
+      if (deckAPlayingRef.current && !crossfadedToB) {
+        syncSource = trySyncFromDeck(deckAChainRef.current, deckATrackRef.current);
+      }
+      if (!syncSource && deckBPlayingRef.current) {
+        syncSource = trySyncFromDeck(deckBChainRef.current, deckBTrackRef.current);
+      }
+
+      if (!syncSource && isAutoSetPlayingRef.current && renderedScheduleRef.current) {
+        const beatList = renderedScheduleRef.current.beatTimesTimeline;
+        if (beatList && beatList.length >= 2) {
+          const stagePosNow =
+            autoSetStartOffsetRef.current + Math.max(0, (nowPerf - autoSetStartPerfRef.current) / 1000);
+          let lo = 0;
+          let hi = beatList.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (beatList[mid] < stagePosNow - 0.002) lo = mid + 1;
+            else hi = mid;
+          }
+          const fallbackPeriod = 60 / Math.max(40, Math.min(240, detectedMasterBpmRef.current || 120));
+          let targetBeatStageTime: number;
+          let realPeriod = fallbackPeriod;
+          if (lo < beatList.length) {
+            targetBeatStageTime = beatList[lo];
+            if (lo + 1 < beatList.length) {
+              realPeriod = Math.max(0.15, beatList[lo + 1] - beatList[lo]);
+            }
+          } else {
+            const lastBeat = beatList[beatList.length - 1];
+            const extraBeats = Math.ceil((stagePosNow - lastBeat) / fallbackPeriod);
+            targetBeatStageTime = lastBeat + Math.max(1, extraBeats) * fallbackPeriod;
+          }
+          syncSource = {
+            nextAudioTime: nowAudio + Math.max(0, targetBeatStageTime - stagePosNow),
+            beatIdx: ((lo % 4) + 4) % 4,
+            realPeriod,
+          };
+        }
+      }
+
+      if (!syncSource && isPreviewPlayingRef.current && aiTransitionPreviewRef.current && deckATrackRef.current) {
+        const trk = deckATrackRef.current;
+        const rawPeriod = 60 / Math.max(40, getEffectiveBpm(trk));
+        const anchor = trk.downbeatTimes[0] ?? trk.beatTimes[0] ?? 0;
+        const localPos =
+          previewStartOffsetRef.current + Math.max(0, (nowPerf - previewStartPerfRef.current) / 1000);
+        const stagePosNow = aiTransitionPreviewRef.current.previewStartSec + localPos;
+        const beatFloat = (stagePosNow - anchor) / rawPeriod;
+        const nextK = Math.ceil(beatFloat - 1e-4);
+        syncSource = {
+          nextAudioTime: nowAudio + Math.max(0, (nextK - beatFloat) * rawPeriod),
+          beatIdx: ((nextK % 4) + 4) % 4,
+          realPeriod: rawPeriod,
+        };
+      }
+
+      const freewheelPeriod = 60 / Math.max(40, Math.min(240, detectedMasterBpmRef.current || 120));
+      let candAudioTime: number;
+      let candBeatIdx: number;
+      let stepPeriod: number;
+
+      if (syncSource) {
+        candAudioTime = syncSource.nextAudioTime;
+        candBeatIdx = syncSource.beatIdx;
+        stepPeriod = syncSource.realPeriod;
+        freewheelBeatAudioTimeRef.current = -1;
+      } else {
+        if (
+          freewheelBeatAudioTimeRef.current < 0 ||
+          freewheelBeatAudioTimeRef.current < nowAudio - freewheelPeriod * 1.5
+        ) {
+          const clk = masterBeatClockRef.current;
+          freewheelBeatAudioTimeRef.current = nowAudio + (1 - clk.phase) * freewheelPeriod;
+          freewheelBeatIdxRef.current = (clk.beatIndex + 1) % 4;
+        }
+        candAudioTime = freewheelBeatAudioTimeRef.current;
+        candBeatIdx = freewheelBeatIdxRef.current;
+        stepPeriod = freewheelPeriod;
+      }
+
+      const dedupMinGap = Math.max(0.08, stepPeriod * 0.45);
+      while (candAudioTime < nowAudio + scheduleAheadSec) {
+        if (
+          candAudioTime >= nowAudio - 0.015 &&
+          (lastScheduledMetronomeAudioTimeRef.current < 0 ||
+            Math.abs(candAudioTime - lastScheduledMetronomeAudioTimeRef.current) > dedupMinGap)
+        ) {
+          triggerDjMetronomeClick(
+            ctx,
+            gain,
+            candAudioTime,
+            candBeatIdx === 0,
+            metronomeAccentDownbeatRef.current
+          );
+          lastScheduledMetronomeAudioTimeRef.current = candAudioTime;
+        }
+        candAudioTime += stepPeriod;
+        candBeatIdx = (candBeatIdx + 1) % 4;
+        if (!syncSource) {
+          freewheelBeatAudioTimeRef.current = candAudioTime;
+          freewheelBeatIdxRef.current = candBeatIdx;
+        }
+      }
+    };
+
+    void runMetronomeScheduler();
+    metronomeTimerRef.current = window.setInterval(() => {
+      void runMetronomeScheduler();
+    }, 25);
+
+    return () => {
+      cancelled = true;
+      if (metronomeTimerRef.current !== null) {
+        window.clearInterval(metronomeTimerRef.current);
+        metronomeTimerRef.current = null;
+      }
+    };
+  }, [isOpen, metronomeEnabled, ensureMetronomeBus]);
+
   useEffect(() => {
     const nudgeTimers = nudgeFlashTimerRef.current;
     return () => {
@@ -4126,6 +5762,16 @@ export function DjStudioModal({
       }
       if (tapPulseTimerRef.current !== null) {
         window.clearTimeout(tapPulseTimerRef.current);
+      }
+      if (metronomeTimerRef.current !== null) {
+        window.clearInterval(metronomeTimerRef.current);
+      }
+      if (metronomeGainRef.current) {
+        try {
+          metronomeGainRef.current.disconnect();
+        } catch {
+          // Ignore disconnect errors on unmount
+        }
       }
       if (nudgeTimers.A !== null) {
         window.clearTimeout(nudgeTimers.A);
@@ -4186,7 +5832,8 @@ export function DjStudioModal({
     setTapTempoBpm(detectedBpm);
 
     const seqId = tapSequenceIdRef.current || `tap-${Date.now()}`;
-    const timestampLabel = new Date().toLocaleTimeString([], {
+    const recordedAtMs = Date.now();
+    const timestampLabel = new Date(recordedAtMs).toLocaleTimeString([], {
       hour12: false,
       hour: '2-digit',
       minute: '2-digit',
@@ -4205,6 +5852,7 @@ export function DjStudioModal({
             bpm: detectedBpm,
             tapCount: calibration.tapCount,
             timestampLabel,
+            recordedAtMs,
             deltaFromPrev,
           },
           ...prev.slice(1),
@@ -4221,10 +5869,11 @@ export function DjStudioModal({
           bpm: detectedBpm,
           tapCount: calibration.tapCount,
           timestampLabel,
+          recordedAtMs,
           deltaFromPrev,
         },
         ...prev,
-      ].slice(0, MAX_DJ_TAP_BPM_LOG);
+      ].slice(0, MAX_DJ_TAP_SESSION_HISTORY);
     });
   }, []);
 
@@ -4233,7 +5882,7 @@ export function DjStudioModal({
     setTapTempoCount(0);
     setTapTempoBpm(null);
     setTapBpmHistory([]);
-    setStatusMessage('Cleared DJ Tap Tempo session log.');
+    setStatusMessage('Cleared DJ Tap Tempo BPM history.');
   }, []);
 
   const handleApplyTappedBpmToDeck = useCallback(
@@ -4259,24 +5908,43 @@ export function DjStudioModal({
     [deckATrack, deckBTrack]
   );
 
+  const scopedTapBpmHistory = useMemo(
+    () => (tapHistoryScope === 'recent' ? tapBpmHistory.slice(0, MAX_DJ_TAP_BPM_LOG) : tapBpmHistory),
+    [tapBpmHistory, tapHistoryScope]
+  );
+
   const tapBpmStats = useMemo(() => {
-    if (tapBpmHistory.length === 0) return null;
-    const values = tapBpmHistory.map((item) => item.bpm);
+    if (scopedTapBpmHistory.length === 0) return null;
+    const values = scopedTapBpmHistory.map((item) => item.bpm);
     const sum = values.reduce((acc, v) => acc + v, 0);
     const avgBpm = Number((sum / values.length).toFixed(1));
     const minBpm = Math.min(...values);
     const maxBpm = Math.max(...values);
     const spreadBpm = Number((maxBpm - minBpm).toFixed(1));
+    const variance =
+      values.reduce((acc, v) => acc + (v - avgBpm) * (v - avgBpm), 0) / values.length;
+    const stdDevBpm = Number(Math.sqrt(variance).toFixed(2));
     const consistency: 'LOCKED' | 'STEADY' | 'DRIFTING' =
       spreadBpm <= 0.8 ? 'LOCKED' : spreadBpm <= 2.0 ? 'STEADY' : 'DRIFTING';
+    const oldest = scopedTapBpmHistory[scopedTapBpmHistory.length - 1];
+    const newest = scopedTapBpmHistory[0];
+    const spanSec = Math.max(0, Math.round((newest.recordedAtMs - oldest.recordedAtMs) / 1000));
+    const spanLabel =
+      spanSec < 60
+        ? `${spanSec}s`
+        : spanSec < 3600
+          ? `${Math.floor(spanSec / 60)}m${spanSec % 60 > 0 ? ` ${spanSec % 60}s` : ''}`
+          : `${Math.floor(spanSec / 3600)}h ${Math.floor((spanSec % 3600) / 60)}m`;
     return {
       avgBpm,
       minBpm,
       maxBpm,
       spreadBpm,
+      stdDevBpm,
       consistency,
+      spanLabel,
     };
-  }, [tapBpmHistory]);
+  }, [scopedTapBpmHistory]);
 
   // Populate Pads 1-4 with studio starter one-shots on first DJ Studio open
   useEffect(() => {
@@ -5222,6 +6890,11 @@ export function DjStudioModal({
       return {
         source: null,
         sourceGain: null,
+        pitchLockSession: null,
+        stemPlaybackActive: false,
+        stemSources: {},
+        stemPitchLockSessions: {},
+        stemGains: {},
         scratchSession: null,
         isScratching: false,
         lowEq,
@@ -5248,9 +6921,84 @@ export function DjStudioModal({
     [getCrossfadeGains]
   );
 
+  const snapTimeToTrackBeatGrid = useCallback(
+    (track: DjTrackAsset | null, rawTimeSec: number): number => {
+      if (!track) return Math.max(0, rawTimeSec);
+      const clamped = Math.max(0, Math.min(track.duration - 0.05, rawTimeSec));
+      const pool = getEffectiveBeatGridPoints(track).map((p) => p.timeSec);
+      const beats = pool.length > 0 ? pool : track.beatTimes;
+      if (!beats || beats.length === 0) return Number(clamped.toFixed(3));
+      return Math.max(0, Math.min(track.duration - 0.05, findNearestBeat(beats, clamped)));
+    },
+    []
+  );
+
+  const resolvePlaybackAlignedStartTime = useCallback(
+    (deck: 'A' | 'B', rawStartSec: number, overridePitchPct?: number): number => {
+      const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+      if (!track) return Math.max(0, rawStartSec);
+      const clamped = Math.max(0, Math.min(track.duration - 0.05, rawStartSec));
+      const transientBypass =
+        deck === 'A' ? deckATransientSeekRef.current : deckBTransientSeekRef.current;
+      if (!syncToBeatGridRef.current || transientBypass) {
+        return clamped;
+      }
+
+      const snappedSelf = snapTimeToTrackBeatGrid(track, clamped);
+      const otherPlaying = deck === 'A' ? deckBPlayingRef.current : deckAPlayingRef.current;
+      const otherChain = deck === 'A' ? deckBChainRef.current : deckAChainRef.current;
+      const otherTrack = deck === 'A' ? deckBTrackRef.current : deckATrackRef.current;
+
+      if (otherPlaying && (otherChain?.source || otherChain?.pitchLockSession) && !otherChain.isScratching && otherTrack) {
+        const otherPitch = deck === 'A' ? deckBPitchPctRef.current : deckAPitchPctRef.current;
+        const otherRate = Math.max(0.7, Math.min(1.35, 1 + otherPitch / 100));
+        let otherLiveTime = otherChain.offsetSec;
+        if (otherChain.pitchLockSession) {
+          otherLiveTime = otherChain.pitchLockSession.getTimeSec();
+        } else {
+          const elapsed = ((performance.now() - otherChain.startedAtPerfMs) / 1000) * otherRate;
+          otherLiveTime = otherChain.offsetSec + Math.max(0, elapsed);
+          if (otherChain.loopBeats > 0) {
+            const otherLoopDur = (60 / Math.max(40, getEffectiveBpm(otherTrack))) * otherChain.loopBeats;
+            if (otherLoopDur > 0.1) {
+              otherLiveTime =
+                otherChain.offsetSec + (((elapsed % otherLoopDur) + otherLoopDur) % otherLoopDur);
+            }
+          }
+        }
+        otherLiveTime = Math.max(0, Math.min(otherTrack.duration - 0.05, otherLiveTime));
+
+        const selfPitch =
+          overridePitchPct ?? (deck === 'A' ? deckAPitchPctRef.current : deckBPitchPctRef.current);
+        const selfRate = Math.max(0.7, Math.min(1.35, 1 + selfPitch / 100));
+        const cmp = computeBeatMatchPhaseComparison(
+          otherTrack,
+          otherLiveTime,
+          otherRate,
+          track,
+          snappedSelf,
+          selfRate
+        );
+        return Math.max(0, Math.min(track.duration - 0.05, snappedSelf + cmp.correctionSecForB));
+      }
+
+      return snappedSelf;
+    },
+    [snapTimeToTrackBeatGrid]
+  );
+
   // Start or pause a live individual DJ Deck (Manual / Interactive DJ workflow)
   const startLiveDeckFromTime = useCallback(
-    async (deck: 'A' | 'B', startTimeSec: number, overridePitchPct?: number) => {
+    async (
+      deck: 'A' | 'B',
+      startTimeSec: number,
+      overridePitchPct?: number,
+      options?: {
+        skipBeatSnap?: boolean;
+        pitchLockOverride?: boolean;
+        loopAnchorSec?: number;
+      }
+    ) => {
       const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
       if (!track) return;
 
@@ -5261,11 +7009,208 @@ export function DjStudioModal({
       if (!bus) return;
       const { ctx, master } = bus;
 
-      const safeStart = Math.max(0, Math.min(track.duration - 0.05, startTimeSec));
+      const safeStart = options?.skipBeatSnap
+        ? Math.max(0, Math.min(track.duration - 0.05, startTimeSec))
+        : resolvePlaybackAlignedStartTime(deck, startTimeSec, overridePitchPct);
       const eq = deck === 'A' ? eqA : eqB;
       const pitchPct = overridePitchPct ?? (deck === 'A' ? deckAPitchPct : deckBPitchPct);
-      const loopBeats = deck === 'A' ? deckALoopBeats : deckBLoopBeats;
+      const loopBeats = deck === 'A' ? deckALoopBeatsRef.current : deckBLoopBeatsRef.current;
       const rate = Math.max(0.7, Math.min(1.35, 1 + pitchPct / 100));
+      const usePitchLock =
+        options?.pitchLockOverride ??
+        (deck === 'A' ? deckAPitchLockRef.current : deckBPitchLockRef.current);
+      const loopAnchor = options?.loopAnchorSec ?? safeStart;
+      const loopEndSec =
+        loopBeats > 0
+          ? Math.min(track.duration, loopAnchor + (60 / Math.max(40, getEffectiveBpm(track))) * loopBeats)
+          : null;
+
+      const chain = createDeckFilterChain(ctx, master, deck, track, loopAnchor, rate, eq, loopBeats);
+      const deckVol = deck === 'A' ? deckAVolumeRef.current : deckBVolumeRef.current;
+      const stemRouting = deck === 'A' ? deckAStemRoutingRef.current : deckBStemRoutingRef.current;
+      const stemEnabled =
+        deck === 'A' ? deckAStemRoutingEnabledRef.current : deckBStemRoutingEnabledRef.current;
+      const activeStems = stemEnabled ? sourceStemsByTrackRef.current[track.id] ?? null : null;
+
+      if (activeStems) {
+        const stemTypes: SourceStemType[] = ['drums', 'bass', 'vocals', 'melodic'];
+        chain.stemPlaybackActive = true;
+        const gainsMap = resolveDeckStemEffectiveGains({
+          routing: stemRouting,
+          deckChannelFader: deckVol,
+          eqLowDb: eq.lowGainDb,
+          eqMidDb: eq.midGainDb,
+          eqHighDb: eq.highGainDb,
+        });
+
+        // Repurpose mapped EQ shelves as pure stem faders without double-filtering unmapped frequencies
+        if (stemTypes.some((s) => stemRouting[s].mappedTarget === 'eq-low')) {
+          chain.lowEq.gain.value = 0;
+        }
+        if (stemTypes.some((s) => stemRouting[s].mappedTarget === 'eq-mid')) {
+          chain.midEq.gain.value = 0;
+        }
+        if (stemTypes.some((s) => stemRouting[s].mappedTarget === 'eq-high')) {
+          chain.highEq.gain.value = 0;
+        }
+
+        if (usePitchLock) {
+          const currentRef = deck === 'A' ? deckAChainRef : deckBChainRef;
+          for (const stemKey of stemTypes) {
+            const stemGain = ctx.createGain();
+            stemGain.gain.value = gainsMap[stemKey];
+            stemGain.connect(chain.lowEq);
+            chain.stemGains[stemKey] = stemGain;
+
+            const sess = createDjPitchLockPlaybackSession({
+              ctx,
+              buffer: activeStems.stems[stemKey],
+              destination: stemGain,
+              initialTimeSec: safeStart,
+              playbackRate: rate,
+              pitchLock: true,
+              loopStartSec: loopBeats > 0 ? loopAnchor : null,
+              loopEndSec,
+              onEnded:
+                stemKey === 'drums'
+                  ? () => {
+                      if (
+                        currentRef.current === chain &&
+                        chain.stemPitchLockSessions.drums === sess &&
+                        !chain.isScratching
+                      ) {
+                        for (const s of Object.values(chain.stemPitchLockSessions)) {
+                          try {
+                            s?.dispose();
+                          } catch {
+                            // ignore
+                          }
+                        }
+                        chain.stemPitchLockSessions = {};
+                        chain.pitchLockSession = null;
+                        currentRef.current = null;
+                        if (deck === 'A') setDeckAPlaying(false);
+                        else setDeckBPlaying(false);
+                      }
+                    }
+                  : undefined,
+            });
+            chain.stemPitchLockSessions[stemKey] = sess;
+          }
+          chain.pitchLockSession = chain.stemPitchLockSessions.drums ?? null;
+          if (deck === 'A') {
+            deckAChainRef.current = chain;
+            deckATimeRef.current = safeStart;
+            setDeckATime(safeStart);
+            setDeckAPlaying(true);
+          } else {
+            deckBChainRef.current = chain;
+            deckBTimeRef.current = safeStart;
+            setDeckBTime(safeStart);
+            setDeckBPlaying(true);
+          }
+          return;
+        }
+
+        const syncStartAudioTime = ctx.currentTime + 0.025;
+        chain.startedAtAudioTime = syncStartAudioTime;
+        chain.startedAtPerfMs = performance.now() + 25;
+
+        for (const stemKey of stemTypes) {
+          const stemGain = ctx.createGain();
+          stemGain.gain.value = gainsMap[stemKey];
+          stemGain.connect(chain.lowEq);
+          chain.stemGains[stemKey] = stemGain;
+
+          const stemSrc = ctx.createBufferSource();
+          stemSrc.buffer = activeStems.stems[stemKey];
+          stemSrc.playbackRate.value = rate;
+          if (loopBeats > 0 && loopEndSec !== null) {
+            stemSrc.loop = true;
+            stemSrc.loopStart = loopAnchor;
+            stemSrc.loopEnd = loopEndSec;
+          }
+          stemSrc.connect(stemGain);
+          chain.stemSources[stemKey] = stemSrc;
+        }
+
+        const primaryStemSrc = chain.stemSources.drums;
+        if (primaryStemSrc) {
+          chain.source = primaryStemSrc;
+          primaryStemSrc.onended = () => {
+            const currentRef = deck === 'A' ? deckAChainRef : deckBChainRef;
+            if (
+              currentRef.current === chain &&
+              chain.stemSources.drums === primaryStemSrc &&
+              !chain.isScratching
+            ) {
+              currentRef.current = null;
+              if (deck === 'A') setDeckAPlaying(false);
+              else setDeckBPlaying(false);
+            }
+          };
+        }
+
+        if (deck === 'A') {
+          deckAChainRef.current = chain;
+          deckATimeRef.current = safeStart;
+          setDeckATime(safeStart);
+          setDeckAPlaying(true);
+        } else {
+          deckBChainRef.current = chain;
+          deckBTimeRef.current = safeStart;
+          setDeckBTime(safeStart);
+          setDeckBPlaying(true);
+        }
+
+        for (const stemSrc of Object.values(chain.stemSources)) {
+          stemSrc?.start(syncStartAudioTime, safeStart);
+        }
+        return;
+      }
+
+      // Standard non-stem playback: scale trimGain by Deck Channel Fader
+      chain.trimGain.gain.value = eq.trimGain * deckVol;
+
+      if (usePitchLock) {
+        const currentRef = deck === 'A' ? deckAChainRef : deckBChainRef;
+        const pitchLockSession = createDjPitchLockPlaybackSession({
+          ctx,
+          buffer: track.audioBuffer,
+          destination: chain.lowEq,
+          initialTimeSec: safeStart,
+          playbackRate: rate,
+          pitchLock: true,
+          loopStartSec: loopBeats > 0 ? loopAnchor : null,
+          loopEndSec,
+          onEnded: () => {
+            if (currentRef.current === chain && chain.pitchLockSession === pitchLockSession && !chain.isScratching) {
+              try {
+                pitchLockSession.dispose();
+              } catch {
+                // ignore
+              }
+              chain.pitchLockSession = null;
+              currentRef.current = null;
+              if (deck === 'A') setDeckAPlaying(false);
+              else setDeckBPlaying(false);
+            }
+          },
+        });
+        chain.pitchLockSession = pitchLockSession;
+        if (deck === 'A') {
+          deckAChainRef.current = chain;
+          deckATimeRef.current = safeStart;
+          setDeckATime(safeStart);
+          setDeckAPlaying(true);
+        } else {
+          deckBChainRef.current = chain;
+          deckBTimeRef.current = safeStart;
+          setDeckBTime(safeStart);
+          setDeckBPlaying(true);
+        }
+        return;
+      }
 
       const source = ctx.createBufferSource();
       source.buffer = track.audioBuffer;
@@ -5274,13 +7219,12 @@ export function DjStudioModal({
       const sourceGain = ctx.createGain();
       sourceGain.gain.value = 1;
 
-      if (loopBeats > 0) {
+      if (loopBeats > 0 && loopEndSec !== null) {
         source.loop = true;
-        source.loopStart = safeStart;
-        source.loopEnd = Math.min(track.duration, safeStart + (60 / getEffectiveBpm(track)) * loopBeats);
+        source.loopStart = loopAnchor;
+        source.loopEnd = loopEndSec;
       }
 
-      const chain = createDeckFilterChain(ctx, master, deck, track, safeStart, rate, eq, loopBeats);
       chain.source = source;
       chain.sourceGain = sourceGain;
       source.connect(sourceGain);
@@ -5288,10 +7232,12 @@ export function DjStudioModal({
 
       if (deck === 'A') {
         deckAChainRef.current = chain;
+        deckATimeRef.current = safeStart;
         setDeckATime(safeStart);
         setDeckAPlaying(true);
       } else {
         deckBChainRef.current = chain;
+        deckBTimeRef.current = safeStart;
         setDeckBTime(safeStart);
         setDeckBPlaying(true);
       }
@@ -5309,16 +7255,282 @@ export function DjStudioModal({
     },
     [
       createDeckFilterChain,
-      deckALoopBeats,
       deckAPitchPct,
-      deckBLoopBeats,
       deckBPitchPct,
       ensureMasterBus,
       eqA,
       eqB,
+      resolvePlaybackAlignedStartTime,
       stopAutoSetPlayback,
       stopDeckChain,
     ]
+  );
+
+  const handleSeparateSourceStems = useCallback(
+    async (targetDeck?: 'A' | 'B') => {
+      const deck = targetDeck ?? sourceStemDeck;
+      if (targetDeck) setSourceStemDeck(targetDeck);
+      const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+      if (!track || isSeparatingSourceStems) return;
+
+      setIsSeparatingSourceStems(true);
+      setSourceStemProgress({
+        pct: 2,
+        stage: `Loading TensorFlow.js stem model for "${track.title}"...`,
+      });
+
+      try {
+        const bus = await ensureMasterBus();
+        const ctx = bus?.ctx ?? (await ensureAudioContext());
+        if (!ctx) {
+          throw new Error('Audio engine could not initialize for AI Source Stem splitting.');
+        }
+        const separated = await separateSourceStemsWithAI(ctx, track.audioBuffer, {
+          trackId: track.id,
+          trackTitle: track.title,
+          onProgress: (pct, stage) => {
+            setSourceStemProgress({ pct, stage });
+          },
+        });
+
+        sourceStemsByTrackRef.current = {
+          ...sourceStemsByTrackRef.current,
+          [track.id]: separated,
+        };
+        setSourceStemsByTrack((prev) => ({ ...prev, [track.id]: separated }));
+
+        if (deck === 'A') {
+          deckAStemRoutingEnabledRef.current = true;
+          setDeckAStemRoutingEnabled(true);
+          if (deckAPlayingRef.current) {
+            void startLiveDeckFromTime('A', deckATimeRef.current, undefined, {
+              skipBeatSnap: true,
+            });
+          }
+        } else {
+          deckBStemRoutingEnabledRef.current = true;
+          setDeckBStemRoutingEnabled(true);
+          if (deckBPlayingRef.current) {
+            void startLiveDeckFromTime('B', deckBTimeRef.current, undefined, {
+              skipBeatSnap: true,
+            });
+          }
+        }
+
+        setStatusMessage(
+          `AI Source Stems ready for "${track.title}" (${separated.aiBackend}): Drums, Bass, Vocals & Melodic mapped to Deck ${deck} mixer faders.`
+        );
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Unable to run AI Source Stem separation.'
+        );
+      } finally {
+        setIsSeparatingSourceStems(false);
+        setSourceStemProgress(null);
+      }
+    },
+    [
+      ensureAudioContext,
+      ensureMasterBus,
+      isSeparatingSourceStems,
+      sourceStemDeck,
+      startLiveDeckFromTime,
+    ]
+  );
+
+  const handleToggleDeckStemRouting = useCallback(
+    (deck: 'A' | 'B') => {
+      const next =
+        deck === 'A' ? !deckAStemRoutingEnabledRef.current : !deckBStemRoutingEnabledRef.current;
+      if (deck === 'A') {
+        deckAStemRoutingEnabledRef.current = next;
+        setDeckAStemRoutingEnabled(next);
+      } else {
+        deckBStemRoutingEnabledRef.current = next;
+        setDeckBStemRoutingEnabled(next);
+      }
+      const isPlaying = deck === 'A' ? deckAPlayingRef.current : deckBPlayingRef.current;
+      if (isPlaying) {
+        const curTime = deck === 'A' ? deckATimeRef.current : deckBTimeRef.current;
+        void startLiveDeckFromTime(deck, curTime, undefined, { skipBeatSnap: true });
+      }
+      setStatusMessage(
+        next
+          ? `Deck ${deck} Live Source Stem Fader Mapping ENABLED.`
+          : `Deck ${deck} switched back to full stereo track playback.`
+      );
+    },
+    [startLiveDeckFromTime]
+  );
+
+  const handleBounceSourceStemMix = useCallback(
+    async (deck: 'A' | 'B', mode: 'deck' | 'apply-main') => {
+      const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+      if (!track || isBouncingSourceStemMix) return;
+      const stems = sourceStemsByTrackRef.current[track.id];
+      if (!stems) return;
+
+      setIsBouncingSourceStemMix(true);
+      try {
+        const routing = deck === 'A' ? deckAStemRoutingRef.current : deckBStemRoutingRef.current;
+        const deckVol = deck === 'A' ? deckAVolumeRef.current : deckBVolumeRef.current;
+        const eq = deck === 'A' ? eqA : eqB;
+
+        const rendered = await renderSourceStemMixBuffer({
+          sourceStems: stems,
+          routing,
+          deckChannelFader: deckVol,
+          eqLowDb: eq.lowGainDb,
+          eqMidDb: eq.midGainDb,
+          eqHighDb: eq.highGainDb,
+        });
+
+        const stemMixTitle = `${track.title} (AI Stem Mix)`;
+        const bouncedAsset = analyzeDjTrackFromBuffer(
+          rendered.audioBuffer,
+          `${stemMixTitle}.wav`,
+          {
+            title: stemMixTitle,
+            artist: track.artist,
+            lyrics: track.lyrics,
+          }
+        );
+
+        setCrate((prev) => [bouncedAsset, ...prev]);
+        stopDeckChain(deck);
+        if (deck === 'A') {
+          setDeckATrackId(bouncedAsset.id);
+          setDeckATime(0);
+          setDeckAOutTime(bouncedAsset.recommendedOutTime);
+        } else {
+          setDeckBTrackId(bouncedAsset.id);
+          setDeckBTime(0);
+          setDeckBInTime(0);
+        }
+
+        if (mode === 'apply-main') {
+          await onApplyDjMix({
+            audioBuffer: rendered.audioBuffer,
+            wavBlob: rendered.wavBlob,
+            duration: rendered.audioBuffer.duration,
+            waveformPeaks: rendered.waveformPeaks,
+            mergedLyrics:
+              currentLyricsRef.current.length > 0
+                ? currentLyricsRef.current
+                : track.lyrics,
+            videoResolver: null,
+            trackTitle: stemMixTitle,
+            trimStart: 0,
+            trimEnd: rendered.audioBuffer.duration,
+            action: 'apply',
+          });
+          setStatusMessage(
+            `Applied "${stemMixTitle}" to Main Studio Audio & loaded onto Deck ${deck}.`
+          );
+        } else {
+          setStatusMessage(
+            `Bounced "${stemMixTitle}" to DJ Crate and loaded onto Deck ${deck}.`
+          );
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Unable to bounce AI Source Stem mix.'
+        );
+      } finally {
+        setIsBouncingSourceStemMix(false);
+      }
+    },
+    [eqA, eqB, isBouncingSourceStemMix, onApplyDjMix, stopDeckChain]
+  );
+
+  const handleToggleDeckPitchLock = useCallback(
+    (deck: 'A' | 'B') => {
+      const next = deck === 'A' ? !deckAPitchLockRef.current : !deckBPitchLockRef.current;
+      if (deck === 'A') {
+        deckAPitchLockRef.current = next;
+        setDeckAPitchLock(next);
+      } else {
+        deckBPitchLockRef.current = next;
+        setDeckBPitchLock(next);
+      }
+
+      const chain = deck === 'A' ? deckAChainRef.current : deckBChainRef.current;
+      const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
+      const pitchPct = deck === 'A' ? deckAPitchPctRef.current : deckBPitchPctRef.current;
+      const rate = Math.max(0.7, Math.min(1.35, 1 + pitchPct / 100));
+
+      if (chain?.scratchSession) {
+        chain.scratchSession.updateLiveParams(
+          rate,
+          deck === 'A' ? deckASlipModeRef.current : deckBSlipModeRef.current,
+          next
+        );
+      } else if (chain?.stemPlaybackActive && track && (deck === 'A' ? deckAPlayingRef.current : deckBPlayingRef.current)) {
+        const hasLoop = chain.loopBeats > 0;
+        const loopEndSec = hasLoop
+          ? Math.min(track.duration, chain.offsetSec + (60 / Math.max(40, getEffectiveBpm(track))) * chain.loopBeats)
+          : null;
+        if (chain.stemPitchLockSessions.drums) {
+          for (const sess of Object.values(chain.stemPitchLockSessions)) {
+            sess?.updateLiveParams(rate, next, hasLoop ? chain.offsetSec : null, loopEndSec);
+          }
+        } else if (next) {
+          const elapsed = ((performance.now() - chain.startedAtPerfMs) / 1000) * chain.playbackRate;
+          let curLiveTime = chain.offsetSec + Math.max(0, elapsed);
+          if (hasLoop) {
+            const loopDur = (60 / Math.max(40, getEffectiveBpm(track))) * chain.loopBeats;
+            if (loopDur > 0.1) {
+              curLiveTime = chain.offsetSec + (((elapsed % loopDur) + loopDur) % loopDur);
+            }
+          }
+          curLiveTime = Math.max(0, Math.min(track.duration - 0.05, curLiveTime));
+          void startLiveDeckFromTime(deck, curLiveTime, undefined, {
+            skipBeatSnap: true,
+            pitchLockOverride: true,
+            loopAnchorSec: hasLoop ? chain.offsetSec : undefined,
+          });
+        }
+      } else if (chain?.pitchLockSession && track) {
+        const hasLoop = chain.loopBeats > 0;
+        const loopEndSec = hasLoop
+          ? Math.min(track.duration, chain.offsetSec + (60 / Math.max(40, getEffectiveBpm(track))) * chain.loopBeats)
+          : null;
+        chain.pitchLockSession.updateLiveParams(
+          rate,
+          next,
+          hasLoop ? chain.offsetSec : null,
+          loopEndSec
+        );
+      } else if (
+        next &&
+        chain?.source &&
+        track &&
+        (deck === 'A' ? deckAPlayingRef.current : deckBPlayingRef.current)
+      ) {
+        // Seamlessly swap live AudioBufferSourceNode into Master Tempo session without disturbing playhead
+        const elapsed = ((performance.now() - chain.startedAtPerfMs) / 1000) * chain.playbackRate;
+        let curLiveTime = chain.offsetSec + Math.max(0, elapsed);
+        if (chain.loopBeats > 0) {
+          const loopDur = (60 / Math.max(40, getEffectiveBpm(track))) * chain.loopBeats;
+          if (loopDur > 0.1) {
+            curLiveTime = chain.offsetSec + (((elapsed % loopDur) + loopDur) % loopDur);
+          }
+        }
+        curLiveTime = Math.max(0, Math.min(track.duration - 0.05, curLiveTime));
+        void startLiveDeckFromTime(deck, curLiveTime, undefined, {
+          skipBeatSnap: true,
+          pitchLockOverride: true,
+          loopAnchorSec: chain.loopBeats > 0 ? chain.offsetSec : undefined,
+        });
+      }
+
+      setStatusMessage(
+        next
+          ? `Deck ${deck} Pitch Lock (Master Tempo) ON — original musical key locked during pitch shifting & scratching.`
+          : `Deck ${deck} Pitch Lock OFF — classic analog pitch-follows-speed mode.`
+      );
+    },
+    [startLiveDeckFromTime]
   );
 
   // Analog Vinyl Scratch handlers for waveform & platter dragging
@@ -5357,7 +7569,51 @@ export function DjStudioModal({
 
       stopAutoSetPlayback();
 
-      // Stop regular AudioBufferSourceNode if currently playing
+      // Stop regular AudioBufferSourceNode, PitchLock, or multi-stem sources if currently playing
+      if (existingChain?.stemPitchLockSessions) {
+        for (const sess of Object.values(existingChain.stemPitchLockSessions)) {
+          try {
+            sess?.dispose();
+          } catch {
+            // ignore
+          }
+        }
+        existingChain.stemPitchLockSessions = {};
+      }
+      if (existingChain?.stemSources) {
+        for (const sSrc of Object.values(existingChain.stemSources)) {
+          if (!sSrc) continue;
+          try {
+            sSrc.onended = null;
+            sSrc.stop();
+            sSrc.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        existingChain.stemSources = {};
+      }
+      if (existingChain?.stemGains) {
+        for (const sGain of Object.values(existingChain.stemGains)) {
+          try {
+            sGain?.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        existingChain.stemGains = {};
+      }
+      if (existingChain) {
+        existingChain.stemPlaybackActive = false;
+      }
+      if (existingChain?.pitchLockSession) {
+        try {
+          existingChain.pitchLockSession.dispose();
+        } catch {
+          // ignore
+        }
+        existingChain.pitchLockSession = null;
+      }
       if (existingChain?.source) {
         try {
           existingChain.source.onended = null;
@@ -5409,6 +7665,7 @@ export function DjStudioModal({
         normalPlaybackRate: rate,
         wasPlaying,
         slipMode: slip,
+        pitchLock: deck === 'A' ? deckAPitchLockRef.current : deckBPitchLockRef.current,
         loopStartSec,
         loopEndSec,
         onPositionUpdate: (timeSec, velocityRate) => {
@@ -5439,19 +7696,28 @@ export function DjStudioModal({
             activeChain.scratchSession = null;
             activeChain.isScratching = false;
           }
+          const transientBypass =
+            deck === 'A' ? deckATransientSeekRef.current : deckBTransientSeekRef.current;
+          const snappedCoastTime =
+            syncToBeatGridRef.current && !transientBypass
+              ? snapTimeToTrackBeatGrid(track, finalTimeSec)
+              : finalTimeSec;
+
           if (deck === 'A') {
             deckAScratchRateRef.current = null;
             setDeckAScratchRate(null);
             setDeckAScratching(false);
-            setDeckATime(finalTimeSec);
+            deckATimeRef.current = snappedCoastTime;
+            setDeckATime(snappedCoastTime);
           } else {
             deckBScratchRateRef.current = null;
             setDeckBScratchRate(null);
             setDeckBScratching(false);
-            setDeckBTime(finalTimeSec);
+            deckBTimeRef.current = snappedCoastTime;
+            setDeckBTime(snappedCoastTime);
           }
           if (resumeNormalPlay) {
-            void startLiveDeckFromTime(deck, finalTimeSec);
+            void startLiveDeckFromTime(deck, snappedCoastTime);
           } else {
             if (ref.current === activeChain) {
               ref.current = null;
@@ -5495,6 +7761,7 @@ export function DjStudioModal({
       ensureMasterBus,
       eqA,
       eqB,
+      snapTimeToTrackBeatGrid,
       startLiveDeckFromTime,
       stopAutoSetPlayback,
     ]
@@ -5599,6 +7866,73 @@ export function DjStudioModal({
       }
 
       const isPlaying = deck === 'A' ? deckAPlayingRef.current : deckBPlayingRef.current;
+      if (chain && chain.stemPlaybackActive && isPlaying) {
+        const beatSec = 60 / Math.max(40, getEffectiveBpm(track));
+        let nextLoopAnchor = chain.offsetSec;
+        if (chain.loopBeats > 0) {
+          nextLoopAnchor = Math.max(0, Math.min(track.duration - 0.1, chain.offsetSec + deltaSec));
+          chain.offsetSec = nextLoopAnchor;
+        }
+        if (chain.stemPitchLockSessions.drums) {
+          for (const sess of Object.values(chain.stemPitchLockSessions)) {
+            sess?.nudgeSec(
+              deltaSec,
+              chain.loopBeats > 0 ? nextLoopAnchor : null,
+              chain.loopBeats > 0 ? Math.min(track.duration, nextLoopAnchor + beatSec * chain.loopBeats) : null
+            );
+          }
+          const nudgedTime = chain.stemPitchLockSessions.drums.getTimeSec();
+          if (deck === 'A') {
+            deckATimeRef.current = nudgedTime;
+            setDeckATime(nudgedTime);
+          } else {
+            deckBTimeRef.current = nudgedTime;
+            setDeckBTime(nudgedTime);
+          }
+        } else {
+          const nowPerf = performance.now();
+          const elapsed = ((nowPerf - chain.startedAtPerfMs) / 1000) * chain.playbackRate;
+          let currentLiveTime = chain.offsetSec + elapsed;
+          if (chain.loopBeats > 0) {
+            const loopDur = beatSec * chain.loopBeats;
+            if (loopDur > 0.1) {
+              currentLiveTime = chain.offsetSec + (((elapsed % loopDur) + loopDur) % loopDur);
+            }
+          }
+          const nudgedTime = Math.max(0, Math.min(track.duration - 0.05, currentLiveTime + deltaSec));
+          void startLiveDeckFromTime(deck, nudgedTime, undefined, {
+            skipBeatSnap: true,
+            loopAnchorSec: chain.loopBeats > 0 ? nextLoopAnchor : undefined,
+          });
+        }
+        recordTelemetry();
+        return;
+      }
+
+      if (chain && chain.pitchLockSession && isPlaying) {
+        const beatSec = 60 / Math.max(40, getEffectiveBpm(track));
+        let nextLoopAnchor = chain.offsetSec;
+        if (chain.loopBeats > 0) {
+          nextLoopAnchor = Math.max(0, Math.min(track.duration - 0.1, chain.offsetSec + deltaSec));
+          chain.offsetSec = nextLoopAnchor;
+        }
+        chain.pitchLockSession.nudgeSec(
+          deltaSec,
+          chain.loopBeats > 0 ? nextLoopAnchor : null,
+          chain.loopBeats > 0 ? Math.min(track.duration, nextLoopAnchor + beatSec * chain.loopBeats) : null
+        );
+        const nudgedTime = chain.pitchLockSession.getTimeSec();
+        if (deck === 'A') {
+          deckATimeRef.current = nudgedTime;
+          setDeckATime(nudgedTime);
+        } else {
+          deckBTimeRef.current = nudgedTime;
+          setDeckBTime(nudgedTime);
+        }
+        recordTelemetry();
+        return;
+      }
+
       if (chain && chain.source && isPlaying) {
         const ctx = chain.lowEq.context;
         const nowPerf = performance.now();
@@ -5782,7 +8116,12 @@ export function DjStudioModal({
       if (!bus) return;
       const { ctx, master } = bus;
 
-      const safeOffset = Math.max(0, Math.min(buf.duration - 0.05, offsetSec));
+      const timelineBeats = renderedScheduleRef.current?.beatTimesTimeline;
+      const alignedOffset =
+        syncToBeatGridRef.current && timelineBeats && timelineBeats.length > 0
+          ? findNearestBeat(timelineBeats, offsetSec)
+          : offsetSec;
+      const safeOffset = Math.max(0, Math.min(buf.duration - 0.05, alignedOffset));
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(master);
@@ -5821,7 +8160,18 @@ export function DjStudioModal({
       const { ctx, master } = bus;
 
       const buf = target.audioBuffer;
-      const safeOffset = Math.max(0, Math.min(Math.max(0.05, buf.duration - 0.05), offsetSec));
+      let alignedLocalOffset = offsetSec;
+      if (syncToBeatGridRef.current && deckATrackRef.current) {
+        const snappedAbs = snapTimeToTrackBeatGrid(
+          deckATrackRef.current,
+          target.previewStartSec + offsetSec
+        );
+        const candidateLocal = snappedAbs - target.previewStartSec;
+        if (candidateLocal >= 0 && candidateLocal <= Math.max(0.05, buf.duration - 0.05)) {
+          alignedLocalOffset = candidateLocal;
+        }
+      }
+      const safeOffset = Math.max(0, Math.min(Math.max(0.05, buf.duration - 0.05), alignedLocalOffset));
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(master);
@@ -5846,7 +8196,7 @@ export function DjStudioModal({
 
       src.start(0, safeOffset);
     },
-    [ensureMasterBus, stopAllDjPlayback]
+    [ensureMasterBus, snapTimeToTrackBeatGrid, stopAllDjPlayback]
   );
 
   // Import audio/video files into crate & optionally assign to Deck A / B
@@ -6409,7 +8759,34 @@ export function DjStudioModal({
   // Performance FX: Vinyl Brake & Echo Out
   const handleTriggerVinylBrake = useCallback((deck: 'A' | 'B') => {
     const chain = deck === 'A' ? deckAChainRef.current : deckBChainRef.current;
-    if (!chain || !chain.source) return;
+    if (!chain) return;
+    if (chain.stemPlaybackActive) {
+      if (chain.stemPitchLockSessions.drums) {
+        for (const sess of Object.values(chain.stemPitchLockSessions)) {
+          sess?.triggerBrake(0.85);
+        }
+      } else {
+        const now = chain.lowEq.context.currentTime;
+        for (const src of Object.values(chain.stemSources)) {
+          if (!src) continue;
+          src.playbackRate.cancelScheduledValues(now);
+          src.playbackRate.setValueAtTime(chain.playbackRate, now);
+          src.playbackRate.exponentialRampToValueAtTime(0.08, now + 0.85);
+        }
+      }
+      window.setTimeout(() => {
+        stopDeckChain(deck);
+      }, 900);
+      return;
+    }
+    if (chain.pitchLockSession) {
+      chain.pitchLockSession.triggerBrake(0.85);
+      window.setTimeout(() => {
+        stopDeckChain(deck);
+      }, 900);
+      return;
+    }
+    if (!chain.source) return;
     const now = chain.source.context.currentTime;
     chain.source.playbackRate.cancelScheduledValues(now);
     chain.source.playbackRate.setValueAtTime(chain.playbackRate, now);
@@ -6427,18 +8804,6 @@ export function DjStudioModal({
     chain.delayWet.gain.setTargetAtTime(currentWet > 0.1 ? 0 : 0.65, now, 0.03);
   }, []);
 
-  const snapTimeToTrackBeatGrid = useCallback(
-    (track: DjTrackAsset | null, rawTimeSec: number): number => {
-      if (!track) return Math.max(0, rawTimeSec);
-      const clamped = Math.max(0, Math.min(track.duration - 0.05, rawTimeSec));
-      const pool = getEffectiveBeatGridPoints(track).map((p) => p.timeSec);
-      const beats = pool.length > 0 ? pool : track.beatTimes;
-      if (!beats || beats.length === 0) return Number(clamped.toFixed(3));
-      return Math.max(0, Math.min(track.duration - 0.05, findNearestBeat(beats, clamped)));
-    },
-    []
-  );
-
   const handleSnapDeckPlayheadToBeatGrid = useCallback(
     (deck: 'A' | 'B') => {
       const track = deck === 'A' ? deckATrackRef.current : deckBTrackRef.current;
@@ -6448,12 +8813,14 @@ export function DjStudioModal({
       if (deck === 'A') {
         deckATimeRef.current = snapped;
         setDeckATime(snapped);
+        setDeckANudgeMs(0);
         if (deckAPlayingRef.current) {
           void startLiveDeckFromTime('A', snapped);
         }
       } else {
         deckBTimeRef.current = snapped;
         setDeckBTime(snapped);
+        setDeckBNudgeMs(0);
         if (deckBPlayingRef.current) {
           void startLiveDeckFromTime('B', snapped);
         }
@@ -6466,24 +8833,48 @@ export function DjStudioModal({
   const handleToggleSyncToBeatGrid = useCallback(() => {
     setSyncToBeatGrid((prev) => {
       const next = !prev;
+      syncToBeatGridRef.current = next;
       setCueSnapToBeat(next);
       if (next) {
+        deckATransientSeekRef.current = false;
+        deckBTransientSeekRef.current = false;
         setDeckATransientSeek(false);
         setDeckBTransientSeek(false);
+        setDeckANudgeMs(0);
+        setDeckBNudgeMs(0);
+        setAlignPhaseToBeat(true);
+
+        let alignedATime = deckATimeRef.current;
         if (deckATrackRef.current) {
-          const snappedA = snapTimeToTrackBeatGrid(deckATrackRef.current, deckATimeRef.current);
-          deckATimeRef.current = snappedA;
-          setDeckATime(snappedA);
+          alignedATime = snapTimeToTrackBeatGrid(deckATrackRef.current, deckATimeRef.current);
+          deckATimeRef.current = alignedATime;
+          setDeckATime(alignedATime);
           if (deckAPlayingRef.current) {
-            void startLiveDeckFromTime('A', snappedA);
+            void startLiveDeckFromTime('A', alignedATime);
           }
         }
         if (deckBTrackRef.current) {
-          const snappedB = snapTimeToTrackBeatGrid(deckBTrackRef.current, deckBTimeRef.current);
-          deckBTimeRef.current = snappedB;
-          setDeckBTime(snappedB);
+          let alignedBTime = snapTimeToTrackBeatGrid(deckBTrackRef.current, deckBTimeRef.current);
+          if (deckATrackRef.current && deckAPlayingRef.current) {
+            const rateA = Math.max(0.7, Math.min(1.35, 1 + deckAPitchPctRef.current / 100));
+            const rateB = Math.max(0.7, Math.min(1.35, 1 + deckBPitchPctRef.current / 100));
+            const cmp = computeBeatMatchPhaseComparison(
+              deckATrackRef.current,
+              alignedATime,
+              rateA,
+              deckBTrackRef.current,
+              alignedBTime,
+              rateB
+            );
+            alignedBTime = Math.max(
+              0,
+              Math.min(deckBTrackRef.current.duration - 0.05, alignedBTime + cmp.correctionSecForB)
+            );
+          }
+          deckBTimeRef.current = alignedBTime;
+          setDeckBTime(alignedBTime);
           if (deckBPlayingRef.current) {
-            void startLiveDeckFromTime('B', snappedB);
+            void startLiveDeckFromTime('B', alignedBTime);
           }
         }
         if (
@@ -6499,17 +8890,27 @@ export function DjStudioModal({
             void startAutoSetFromTime(snappedSet);
           }
         }
+        if (isPreviewPlayingRef.current && aiTransitionPreviewRef.current && deckATrackRef.current) {
+          const curLocal =
+            previewStartOffsetRef.current + (performance.now() - previewStartPerfRef.current) / 1000;
+          void startTransitionPreviewFromTime(curLocal, aiTransitionPreviewRef.current);
+        }
         setStatusMessage(
-          'Sync to Beat Grid enabled — seeking & cueing snap to nearest beat marker.'
+          'Snap-to-Grid enabled — playback and waveform seeking locked to nearest beat marker.'
         );
       } else {
         setStatusMessage(
-          'Sync to Beat Grid disabled — free millisecond seeking & cueing active.'
+          'Snap-to-Grid disabled — free millisecond playback & seeking active.'
         );
       }
       return next;
     });
-  }, [snapTimeToTrackBeatGrid, startAutoSetFromTime, startLiveDeckFromTime]);
+  }, [
+    snapTimeToTrackBeatGrid,
+    startAutoSetFromTime,
+    startLiveDeckFromTime,
+    startTransitionPreviewFromTime,
+  ]);
 
   // Cue Point Manager handlers
   const handlePlaceCuePoint = useCallback(
@@ -7165,36 +9566,50 @@ export function DjStudioModal({
       // Update live deck playheads (skip while active scratch session drives playhead directly)
       let liveTimeA = deckATimeRef.current;
       const chainA = deckAChainRef.current;
-      if (chainA && chainA.source && !chainA.isScratching && deckAPlayingRef.current && deckATrackRef.current) {
-        const elapsed = ((now - chainA.startedAtPerfMs) / 1000) * chainA.playbackRate;
-        let t = chainA.offsetSec + elapsed;
-        if (chainA.loopBeats > 0) {
-          const loopDur = (60 / getEffectiveBpm(deckATrackRef.current)) * chainA.loopBeats;
-          if (loopDur > 0.1) {
-            t = chainA.offsetSec + ((elapsed % loopDur) + loopDur) % loopDur;
+      if (chainA && !chainA.isScratching && deckAPlayingRef.current && deckATrackRef.current) {
+        if (chainA.pitchLockSession) {
+          const t = Math.min(deckATrackRef.current.duration, chainA.pitchLockSession.getTimeSec());
+          liveTimeA = t;
+          deckATimeRef.current = t;
+          setDeckATime(t);
+        } else if (chainA.source) {
+          const elapsed = ((now - chainA.startedAtPerfMs) / 1000) * chainA.playbackRate;
+          let t = chainA.offsetSec + elapsed;
+          if (chainA.loopBeats > 0) {
+            const loopDur = (60 / getEffectiveBpm(deckATrackRef.current)) * chainA.loopBeats;
+            if (loopDur > 0.1) {
+              t = chainA.offsetSec + ((elapsed % loopDur) + loopDur) % loopDur;
+            }
+          } else {
+            t = Math.min(deckATrackRef.current.duration, t);
           }
-        } else {
-          t = Math.min(deckATrackRef.current.duration, t);
+          liveTimeA = t;
+          setDeckATime(t);
         }
-        liveTimeA = t;
-        setDeckATime(t);
       }
 
       let liveTimeB = deckBTimeRef.current;
       const chainB = deckBChainRef.current;
-      if (chainB && chainB.source && !chainB.isScratching && deckBPlayingRef.current && deckBTrackRef.current) {
-        const elapsed = ((now - chainB.startedAtPerfMs) / 1000) * chainB.playbackRate;
-        let t = chainB.offsetSec + elapsed;
-        if (chainB.loopBeats > 0) {
-          const loopDur = (60 / getEffectiveBpm(deckBTrackRef.current)) * chainB.loopBeats;
-          if (loopDur > 0.1) {
-            t = chainB.offsetSec + ((elapsed % loopDur) + loopDur) % loopDur;
+      if (chainB && !chainB.isScratching && deckBPlayingRef.current && deckBTrackRef.current) {
+        if (chainB.pitchLockSession) {
+          const t = Math.min(deckBTrackRef.current.duration, chainB.pitchLockSession.getTimeSec());
+          liveTimeB = t;
+          deckBTimeRef.current = t;
+          setDeckBTime(t);
+        } else if (chainB.source) {
+          const elapsed = ((now - chainB.startedAtPerfMs) / 1000) * chainB.playbackRate;
+          let t = chainB.offsetSec + elapsed;
+          if (chainB.loopBeats > 0) {
+            const loopDur = (60 / getEffectiveBpm(deckBTrackRef.current)) * chainB.loopBeats;
+            if (loopDur > 0.1) {
+              t = chainB.offsetSec + ((elapsed % loopDur) + loopDur) % loopDur;
+            }
+          } else {
+            t = Math.min(deckBTrackRef.current.duration, t);
           }
-        } else {
-          t = Math.min(deckBTrackRef.current.duration, t);
+          liveTimeB = t;
+          setDeckBTime(t);
         }
-        liveTimeB = t;
-        setDeckBTime(t);
       }
 
       // Update Auto-Set or 5s Preview timeline playhead
@@ -7286,6 +9701,40 @@ export function DjStudioModal({
 
       if (beatGridGlowSubscribersRef.current.size > 0) {
         beatGridGlowSubscribersRef.current.forEach((drawFn) => drawFn());
+      }
+
+      if (metronomeEnabledRef.current) {
+        const pulse = computeMasterBeatGlowPulse(masterBeatClockRef.current.phase);
+        const curBeatIdx = masterBeatClockRef.current.beatIndex;
+        const isDownbeat = curBeatIdx === 0 && metronomeAccentDownbeatRef.current;
+        if (metronomeBtnBeatLedRef.current) {
+          metronomeBtnBeatLedRef.current.style.opacity = (0.28 + pulse * 0.72).toFixed(3);
+          metronomeBtnBeatLedRef.current.style.transform = `scale(${(0.85 + pulse * 0.45).toFixed(2)})`;
+          metronomeBtnBeatLedRef.current.style.backgroundColor = isDownbeat ? '#f59e0b' : '#22d3ee';
+        }
+        metronomeMixerBeatPipsRef.current.forEach((pip, idx) => {
+          if (!pip) return;
+          const active = idx === curBeatIdx;
+          if (active) {
+            pip.style.opacity = (0.4 + pulse * 0.6).toFixed(3);
+            pip.style.backgroundColor =
+              idx === 0 && metronomeAccentDownbeatRef.current ? '#f59e0b' : '#22d3ee';
+          } else {
+            pip.style.opacity = '0.2';
+            pip.style.backgroundColor = '#475569';
+          }
+        });
+      } else {
+        if (metronomeBtnBeatLedRef.current) {
+          metronomeBtnBeatLedRef.current.style.opacity = '0.35';
+          metronomeBtnBeatLedRef.current.style.transform = 'scale(1)';
+          metronomeBtnBeatLedRef.current.style.backgroundColor = '#64748b';
+        }
+        metronomeMixerBeatPipsRef.current.forEach((pip) => {
+          if (!pip) return;
+          pip.style.opacity = '0.18';
+          pip.style.backgroundColor = '#475569';
+        });
       }
 
       // Update Loop Deck playhead bar inside the 4-beat window
@@ -7982,6 +10431,89 @@ export function DjStudioModal({
                       : tapTempoBpm !== null
                         ? `Tap ${tapTempoBpm.toFixed(1)}`
                         : 'Tap BPM'}
+                  </button>
+                  {tapBpmHistory.length >= 2 && (() => {
+                    const chrono = [...tapBpmHistory].slice(0, 16).reverse();
+                    const vals = chrono.map((c) => c.bpm);
+                    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+                    const halfSpan = Math.max(
+                      1.5,
+                      ...vals.map((v) => Math.abs(v - mean) + 0.4)
+                    );
+                    const w = 48;
+                    const h = 16;
+                    const pts = vals
+                      .map((v, idx) => {
+                        const x = 2 + (idx / Math.max(1, vals.length - 1)) * (w - 4);
+                        const y = h / 2 - Math.max(-1, Math.min(1, (v - mean) / halfSpan)) * (h / 2 - 2.5);
+                        return `${x.toFixed(1)},${y.toFixed(1)}`;
+                      })
+                      .join(' ');
+                    const latestY =
+                      h / 2 -
+                      Math.max(-1, Math.min(1, (vals[vals.length - 1] - mean) / halfSpan)) *
+                        (h / 2 - 2.5);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          tapTempoPanelRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          })
+                        }
+                        title={`BPM History (${tapBpmHistory.length} readings · Avg ${mean.toFixed(1)} BPM) — click to inspect chart`}
+                        className="px-1.5 py-0.5 rounded bg-[#090b10] border border-emerald-400/25 hover:border-emerald-400/55 flex items-center cursor-pointer shrink-0"
+                      >
+                        <svg
+                          viewBox={`0 0 ${w} ${h}`}
+                          className="w-12 h-4 block overflow-visible"
+                          role="img"
+                          aria-label="Recent BPM history sparkline"
+                        >
+                          <line
+                            x1={1}
+                            y1={h / 2}
+                            x2={w - 1}
+                            y2={h / 2}
+                            stroke="rgba(148, 163, 184, 0.28)"
+                            strokeDasharray="2 2"
+                            strokeWidth={0.8}
+                          />
+                          <polyline
+                            fill="none"
+                            stroke="#34d399"
+                            strokeWidth={1.35}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            points={pts}
+                          />
+                          <circle
+                            cx={w - 2}
+                            cy={latestY}
+                            r={2}
+                            fill="#34d399"
+                          />
+                        </svg>
+                      </button>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    onClick={toggleMetronome}
+                    aria-pressed={metronomeEnabled}
+                    title={`Toggle beat-synced audible click track aligned to ${detectedMasterBpm.toFixed(1)} BPM`}
+                    className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase tracking-wider border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      metronomeEnabled
+                        ? 'bg-amber-400/20 text-amber-200 border-amber-400/50 hover:bg-amber-400/30'
+                        : 'bg-white/[0.06] text-slate-300 border-white/[0.12] hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    <span
+                      ref={metronomeBtnBeatLedRef}
+                      className="w-1.5 h-1.5 rounded-full bg-slate-500 transition-transform duration-75"
+                    />
+                    <span>Click {metronomeEnabled ? `${detectedMasterBpm.toFixed(1)}` : 'Off'}</span>
                   </button>
                 </div>
               </div>
@@ -9318,20 +11850,23 @@ export function DjStudioModal({
                   ))}
                 </div>
 
-                {/* Sync Playhead & Cues to Beat Grid Toggle */}
+                {/* Waveform Snap-to-Grid Toggle */}
                 <button
                   type="button"
                   aria-pressed={syncToBeatGrid}
                   onClick={handleToggleSyncToBeatGrid}
-                  title="Snap playhead and cue points to nearest beat marker when seeking or cueing"
+                  title="Snap-to-Grid: Force playback, seeking & cueing alignment to the nearest beat marker on the DJ Studio beat grid"
                   className={`px-2 py-0.5 rounded-lg text-[10px] font-medium border flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                     syncToBeatGrid
-                      ? 'bg-cyan-500/20 border-cyan-400/45 text-cyan-200'
+                      ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
                       : 'bg-[#090b10] border-white/[0.08] text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   <Magnet className="w-3 h-3" />
-                  <span>Sync to Beat Grid</span>
+                  <span>Snap-to-Grid</span>
+                  <span className="font-mono text-[9px] opacity-80">
+                    {syncToBeatGrid ? 'ON' : 'OFF'}
+                  </span>
                 </button>
 
                 {/* Visual Beat Grid Overlay Toggle & Subdivision */}
@@ -9494,6 +12029,7 @@ export function DjStudioModal({
               playheadSec={autoSetTime}
               showBeatGrid={showBeatGridOverlay}
               beatGridSubdivision={beatGridSubdivision}
+              snapToGrid={syncToBeatGrid}
               masterBeatClockRef={masterBeatClockRef}
               registerBeatPulseDraw={registerBeatPulseDraw}
               previewHighlight={
@@ -9514,11 +12050,15 @@ export function DjStudioModal({
                   t >= aiTransitionPreview.previewStartSec - 0.15 &&
                   t <= aiTransitionPreview.previewEndSec + 0.15
                 ) {
+                  const previewTargetSec =
+                    syncToBeatGrid && deckATrack
+                      ? snapTimeToTrackBeatGrid(deckATrack, t)
+                      : t;
                   const localSeek = Math.max(
                     0,
                     Math.min(
                       aiTransitionPreview.durationSec - 0.05,
-                      t - aiTransitionPreview.previewStartSec
+                      previewTargetSec - aiTransitionPreview.previewStartSec
                     )
                   );
                   await startTransitionPreviewFromTime(localSeek, aiTransitionPreview);
@@ -10096,8 +12636,11 @@ export function DjStudioModal({
             </div>
           </div>
 
-          {/* Tap Tempo & Visual Last-5 BPM Session History Log */}
-          <div className="bg-[#121620] border border-emerald-400/20 rounded-xl p-3 space-y-2.5">
+          {/* Tap Tempo & Long-Session BPM History Sparkline + Rolling Last-5 Quick Cards */}
+          <div
+            ref={tapTempoPanelRef}
+            className="bg-[#121620] border border-emerald-400/20 rounded-xl p-3 space-y-2.5"
+          >
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
               {/* Left: Tactile Tap Pad + Live BPM Readout + Quick Deck Sync */}
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -10109,7 +12652,7 @@ export function DjStudioModal({
                       ? 'bg-emerald-400 text-[#090b10] border-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.45)] scale-[0.98]'
                       : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border-emerald-400/40'
                   }`}
-                  title="Tap at least 2 beats to measure live BPM and add to the visual Last-5 History Log"
+                  title="Tap at least 2 beats to measure live BPM and plot onto the BPM History sparkline"
                 >
                   <Activity className={`w-3.5 h-3.5 ${tapPulseFlash ? 'animate-ping' : ''}`} />
                   <span className="whitespace-nowrap">
@@ -10156,23 +12699,62 @@ export function DjStudioModal({
                 </div>
               </div>
 
-              {/* Center: Visual SVG Tempo-Consistency Sparkline & Transition Drift Comparison */}
+              {/* Center: BPM History Sparkline Graph & Session Tempo Stability */}
               <div className="flex-1 min-w-0 bg-[#090b10] border border-white/[0.08] rounded-lg px-2.5 py-1.5 flex flex-col sm:flex-row sm:items-center gap-2.5">
-                <div className="flex-1 min-w-[180px]">
-                  <div className="flex items-center justify-between text-[9px] font-mono text-slate-400 mb-1">
-                    <span className="uppercase tracking-wider font-semibold text-slate-300">
-                      Visual BPM Consistency ({tapBpmHistory.length}/5)
-                    </span>
-                    <span className="text-slate-500">
-                      {tapBpmStats
-                        ? `Range ${tapBpmStats.minBpm.toFixed(1)}–${tapBpmStats.maxBpm.toFixed(1)} BPM`
-                        : 'Tap 2+ bursts to plot transition drift'}
-                    </span>
+                <div className="flex-1 min-w-[200px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[9px] font-mono text-slate-400 mb-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-sans text-[10px] font-semibold text-slate-200">
+                        BPM History
+                      </span>
+                      <span className="tabular-nums text-slate-400">
+                        {scopedTapBpmHistory.length}/{tapHistoryScope === 'session' ? MAX_DJ_TAP_SESSION_HISTORY : MAX_DJ_TAP_BPM_LOG}
+                        {tapBpmStats && tapBpmStats.spanLabel !== '0s' ? ` · ${tapBpmStats.spanLabel}` : ''}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-slate-500 tabular-nums hidden sm:inline">
+                        {tapBpmStats
+                          ? `${tapBpmStats.minBpm.toFixed(1)}–${tapBpmStats.maxBpm.toFixed(1)} BPM`
+                          : 'Tap 2+ sequences to chart drift'}
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="BPM history window"
+                        className="flex items-center p-0.5 rounded bg-[#121620] border border-white/[0.08]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setTapHistoryScope('session')}
+                          className={`px-1.5 py-0.5 rounded text-[8.5px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                            tapHistoryScope === 'session'
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Session ({tapBpmHistory.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTapHistoryScope('recent')}
+                          className={`px-1.5 py-0.5 rounded text-[8.5px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                            tapHistoryScope === 'recent'
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Last 5
+                        </button>
+                      </div>
+                    </div>
                   </div>
                   {(() => {
-                    const chronological = [...tapBpmHistory].reverse();
-                    const chartW = 240;
-                    const chartH = 42;
+                    const chronological = [...scopedTapBpmHistory].reverse();
+                    const chartW = 320;
+                    const chartH = 52;
+                    const padL = 32;
+                    const padR = 8;
+                    const plotW = chartW - padL - padR;
                     const refCenter = tapBpmStats?.avgBpm ?? detectedMasterBpm;
                     const halfSpan = Math.max(
                       2.0,
@@ -10183,6 +12765,8 @@ export function DjStudioModal({
                           ) + 0.6
                         : 2.5
                     );
+                    const yTopBpm = refCenter + halfSpan;
+                    const yBotBpm = refCenter - halfSpan;
                     const yForBpm = (bpm: number) => {
                       const norm = (bpm - refCenter) / halfSpan; // -1..+1
                       const clamped = Math.max(-1, Math.min(1, norm));
@@ -10193,8 +12777,8 @@ export function DjStudioModal({
                     const points = chronological.map((entry, i) => {
                       const x =
                         chronological.length === 1
-                          ? chartW / 2
-                          : 16 + (i / Math.max(1, chronological.length - 1)) * (chartW - 32);
+                          ? padL + plotW / 2
+                          : padL + (i / Math.max(1, chronological.length - 1)) * plotW;
                       const y = yForBpm(entry.bpm);
                       const driftFromMean = entry.bpm - refCenter;
                       const strokeColor =
@@ -10206,47 +12790,111 @@ export function DjStudioModal({
                       return { entry, x, y, strokeColor, isLatest: i === chronological.length - 1 };
                     });
                     const polyPoints = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+                    const areaPath =
+                      points.length >= 2
+                        ? `M ${points[0].x.toFixed(1)},${chartH - 3} ` +
+                          points.map((p) => `L ${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ') +
+                          ` L ${points[points.length - 1].x.toFixed(1)},${chartH - 3} Z`
+                        : '';
+                    const masterBpmInRange =
+                      detectedMasterBpm >= yBotBpm && detectedMasterBpm <= yTopBpm
+                        ? yForBpm(detectedMasterBpm)
+                        : null;
 
                     return (
                       <svg
                         viewBox={`0 0 ${chartW} ${chartH}`}
-                        className="w-full h-10 overflow-visible block"
+                        className="w-full h-[52px] overflow-visible block"
                         role="img"
-                        aria-label="Visual BPM history trendline"
+                        aria-label="BPM history sparkline chart"
                       >
+                        <defs>
+                          <linearGradient id="dj-bpm-history-fill" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="#34d399" stopOpacity="0.28" />
+                            <stop offset="100%" stopColor="#34d399" stopOpacity="0.01" />
+                          </linearGradient>
+                        </defs>
+                        {/* Min / Avg / Max Y-Axis Labels */}
+                        <text
+                          x={padL - 4}
+                          y={9}
+                          textAnchor="end"
+                          fill="rgba(148, 163, 184, 0.65)"
+                          fontSize={7.5}
+                          fontFamily="ui-monospace, SFMono-Regular, monospace"
+                        >
+                          {yTopBpm.toFixed(0)}
+                        </text>
+                        <text
+                          x={padL - 4}
+                          y={chartH / 2 + 2.5}
+                          textAnchor="end"
+                          fill="rgba(52, 211, 153, 0.8)"
+                          fontSize={7.5}
+                          fontFamily="ui-monospace, SFMono-Regular, monospace"
+                        >
+                          {refCenter.toFixed(0)}
+                        </text>
+                        <text
+                          x={padL - 4}
+                          y={chartH - 3}
+                          textAnchor="end"
+                          fill="rgba(148, 163, 184, 0.65)"
+                          fontSize={7.5}
+                          fontFamily="ui-monospace, SFMono-Regular, monospace"
+                        >
+                          {yBotBpm.toFixed(0)}
+                        </text>
                         {/* ±0.8 BPM Locked Stability Zone Band */}
                         <rect
-                          x={6}
+                          x={padL}
                           y={bandTop}
-                          width={chartW - 12}
+                          width={plotW}
                           height={bandHeight}
                           rx={3}
                           fill="rgba(52, 211, 153, 0.09)"
                         />
                         {/* Mean Reference Dashed Line */}
                         <line
-                          x1={6}
+                          x1={padL}
                           y1={chartH / 2}
-                          x2={chartW - 6}
+                          x2={chartW - padR}
                           y2={chartH / 2}
                           stroke="rgba(148, 163, 184, 0.35)"
                           strokeWidth={1}
                           strokeDasharray="3 3"
                         />
-                        {/* Connecting Trendline */}
+                        {/* Master Track BPM Reference Dotted Line */}
+                        {masterBpmInRange !== null && Math.abs(detectedMasterBpm - refCenter) > 0.15 && (
+                          <line
+                            x1={padL}
+                            y1={masterBpmInRange}
+                            x2={chartW - padR}
+                            y2={masterBpmInRange}
+                            stroke="rgba(34, 211, 238, 0.4)"
+                            strokeWidth={1}
+                            strokeDasharray="1.5 2.5"
+                          />
+                        )}
+                        {/* Shaded Sparkline Area Fill */}
+                        {areaPath && (
+                          <path d={areaPath} fill="url(#dj-bpm-history-fill)" />
+                        )}
+                        {/* Connecting Sparkline Polyline */}
                         {points.length >= 2 && (
                           <polyline
                             fill="none"
-                            stroke="rgba(52, 211, 153, 0.7)"
+                            stroke="rgba(52, 211, 153, 0.85)"
                             strokeWidth={1.75}
                             strokeLinejoin="round"
                             strokeLinecap="round"
                             points={polyPoints}
                           />
                         )}
-                        {/* Vertical Deviation Stems & Interactive BPM Nodes */}
+                        {/* Interactive BPM History Nodes */}
                         {points.map((pt) => {
                           const isSelected = tapTempoBpm === pt.entry.bpm;
+                          const showStem = points.length <= 14;
                           return (
                             <g
                               key={pt.entry.id}
@@ -10254,22 +12902,24 @@ export function DjStudioModal({
                               onClick={() => setTapTempoBpm(pt.entry.bpm)}
                             >
                               <title>{`${pt.entry.bpm.toFixed(1)} BPM (${pt.entry.tapCount} taps @ ${pt.entry.timestampLabel})`}</title>
-                              <line
-                                x1={pt.x}
-                                y1={chartH / 2}
-                                x2={pt.x}
-                                y2={pt.y}
-                                stroke={pt.strokeColor}
-                                strokeOpacity={0.55}
-                                strokeWidth={2}
-                              />
+                              {showStem && (
+                                <line
+                                  x1={pt.x}
+                                  y1={chartH / 2}
+                                  x2={pt.x}
+                                  y2={pt.y}
+                                  stroke={pt.strokeColor}
+                                  strokeOpacity={0.45}
+                                  strokeWidth={1.6}
+                                />
+                              )}
                               <circle
                                 cx={pt.x}
                                 cy={pt.y}
-                                r={pt.isLatest || isSelected ? 4.5 : 3.3}
+                                r={pt.isLatest || isSelected ? 4 : points.length > 16 ? 2.2 : 3}
                                 fill={pt.strokeColor}
                                 stroke={isSelected ? '#ffffff' : '#090b10'}
-                                strokeWidth={1.5}
+                                strokeWidth={points.length > 16 && !pt.isLatest && !isSelected ? 1 : 1.5}
                               />
                             </g>
                           );
@@ -10315,6 +12965,12 @@ export function DjStudioModal({
                       {tapBpmStats ? `${tapBpmStats.spreadBpm.toFixed(1)}` : '--'}
                     </div>
                   </div>
+                  <div className="pl-2 border-l border-white/[0.08]">
+                    <div className="text-[9px] uppercase text-slate-500">Std Dev σ</div>
+                    <div className="text-slate-200 font-semibold">
+                      {tapBpmStats ? `±${tapBpmStats.stdDevBpm.toFixed(1)}` : '--'}
+                    </div>
+                  </div>
                   {tapBpmStats && (
                     <span
                       className={`px-1.5 py-0.5 rounded text-[9px] font-bold tracking-wider border ${
@@ -10341,7 +12997,7 @@ export function DjStudioModal({
               </div>
             </div>
 
-            {/* Rolling Last 5 Detected BPM Visual Cards with Drift Meters */}
+            {/* Rolling Last 5 Detected BPM Quick Cards with Drift Meters */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
               {Array.from({ length: MAX_DJ_TAP_BPM_LOG }).map((_, idx) => {
                 const entry = tapBpmHistory[idx];
@@ -10616,14 +13272,88 @@ export function DjStudioModal({
                       })()}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleSyncDeckBpm('A')}
-                      disabled={!deckATrack || !deckBTrack}
-                      className="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 cursor-pointer disabled:opacity-35 shrink-0"
-                    >
-                      SYNC
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDeckPitchLock('A')}
+                        disabled={!deckATrack}
+                        aria-pressed={deckAPitchLock}
+                        title="Pitch Lock (Master Tempo): keep Deck A's original musical key during pitch shifting & vinyl scratching"
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                          deckAPitchLock
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                            : 'bg-white/[0.05] hover:bg-white/[0.1] text-slate-400 border-white/[0.1]'
+                        }`}
+                      >
+                        {deckAPitchLock ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
+                        <span>Pitch Lock</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSourceStemDeck('A');
+                          sourceStemLabRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          });
+                          if (deckATrack && !sourceStemsByTrack[deckATrack.id]) {
+                            void handleSeparateSourceStems('A');
+                          }
+                        }}
+                        disabled={!deckATrack || isSeparatingSourceStems}
+                        title="Split Deck A into Drums, Bass, Vocals & Melodic stems with on-browser TensorFlow.js AI and map them to mixer faders"
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                          deckATrack && sourceStemsByTrack[deckATrack.id]
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                            : 'bg-white/[0.05] hover:bg-emerald-500/15 text-slate-300 hover:text-emerald-200 border-white/[0.1]'
+                        }`}
+                      >
+                        <Sliders className="w-2.5 h-2.5" />
+                        <span>
+                          {deckATrack && sourceStemsByTrack[deckATrack.id]
+                            ? 'AI Stems'
+                            : 'Split 4 Stems'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBeatSepDeck('A');
+                          beatSwapLabRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          });
+                          if (deckATrack && !beatSepStemsByTrack[deckATrack.id]) {
+                            void handleSeparateDeckBeats('A');
+                          }
+                        }}
+                        disabled={!deckATrack || isSeparatingBeats}
+                        title="Separate Deck A audio from beats and layer a unique custom drum groove"
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                          deckATrack && beatSepStemsByTrack[deckATrack.id]
+                            ? 'bg-violet-500/20 text-violet-200 border-violet-400/50'
+                            : 'bg-white/[0.05] hover:bg-violet-500/15 text-slate-300 hover:text-violet-200 border-white/[0.1]'
+                        }`}
+                      >
+                        <Layers className="w-2.5 h-2.5" />
+                        <span>
+                          {deckATrack && beatSepStemsByTrack[deckATrack.id]
+                            ? 'Beat Swap'
+                            : 'Split Beats'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSyncDeckBpm('A')}
+                        disabled={!deckATrack || !deckBTrack}
+                        className="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35"
+                      >
+                        SYNC
+                      </button>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -10658,7 +13388,19 @@ export function DjStudioModal({
                       <button
                         key={lb}
                         type="button"
-                        onClick={() => setDeckALoopBeats((cur) => (cur === lb ? 0 : lb))}
+                        onClick={() => {
+                          const nextLoop = deckALoopBeats === lb ? 0 : lb;
+                          deckALoopBeatsRef.current = nextLoop;
+                          setDeckALoopBeats(nextLoop);
+                          if (nextLoop > 0 && syncToBeatGrid && !deckATransientSeek && deckATrack) {
+                            const snapped = snapTimeToTrackBeatGrid(deckATrack, deckATimeRef.current);
+                            deckATimeRef.current = snapped;
+                            setDeckATime(snapped);
+                            if (deckAPlaying) {
+                              void startLiveDeckFromTime('A', snapped);
+                            }
+                          }
+                        }}
                         disabled={!deckATrack}
                         className={`px-2 py-1 rounded-md text-[10px] font-mono border cursor-pointer disabled:opacity-40 ${
                           deckALoopBeats === lb
@@ -10919,22 +13661,25 @@ export function DjStudioModal({
                       type="button"
                       disabled={!deckATrack}
                       onClick={() => {
-                        if (deckATransientSeek) {
+                        if (deckATransientSeek || !syncToBeatGrid) {
+                          deckATransientSeekRef.current = false;
+                          syncToBeatGridRef.current = true;
                           setDeckATransientSeek(false);
                           if (!syncToBeatGrid) setSyncToBeatGrid(true);
                           handleSnapDeckPlayheadToBeatGrid('A');
                         } else {
+                          deckATransientSeekRef.current = true;
                           setDeckATransientSeek(true);
                         }
                       }}
-                      title="Toggle Beat-Grid quantized waveform seeking vs Free Millisecond seeking"
-                      className={`px-1.5 py-0.5 rounded font-mono text-[8.5px] border cursor-pointer disabled:opacity-35 ${
+                      title="Toggle Snap-to-Grid quantized waveform alignment vs Free Millisecond seeking"
+                      className={`px-1.5 py-0.5 rounded font-mono text-[8.5px] border cursor-pointer disabled:opacity-35 whitespace-nowrap ${
                         deckATransientSeek || !syncToBeatGrid
                           ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
                           : 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
                       }`}
                     >
-                      {deckATransientSeek || !syncToBeatGrid ? 'Free ms' : 'Beat Snap'}
+                      {deckATransientSeek || !syncToBeatGrid ? 'Free ms' : 'Snap-to-Grid'}
                     </button>
                     <button
                       type="button"
@@ -11042,6 +13787,8 @@ export function DjStudioModal({
                   nudgeAccumMs={deckANudgeMs}
                   nudgeFlash={deckANudgeFlash}
                   harmonicCompatibility={deckATrack && deckBTrack ? harmonicComparison : null}
+                  harmonicLibraryCue={deckAHarmonicLibraryCue}
+                  phaseAlignment={deckAPhaseAlignment}
                   spectrogramMode={spectrogramMode}
                   loopWindowStartSec={
                     deckATrack && deckALoopBeats > 0
@@ -11243,32 +13990,88 @@ export function DjStudioModal({
               </div>
 
               {/* Deck A EQ + Filter + Pitch */}
-              <div className="grid grid-cols-5 gap-2 bg-[#090b10] border border-white/[0.07] rounded-lg p-2">
-                {(
-                  [
-                    { label: 'LOW', val: eqA.lowGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqA((p) => ({ ...p, lowGainDb: v })) },
-                    { label: 'MID', val: eqA.midGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqA((p) => ({ ...p, midGainDb: v })) },
-                    { label: 'HIGH', val: eqA.highGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqA((p) => ({ ...p, highGainDb: v })) },
-                    { label: 'FILTER', val: eqA.filterSweep, min: -1, max: 1, step: 0.05, onChange: (v: number) => setEqA((p) => ({ ...p, filterSweep: v })) },
-                    { label: 'PITCH', val: deckAPitchPct, min: -16, max: 16, step: 0.5, onChange: (v: number) => setDeckAPitchPct(v) },
-                  ]
-                ).map((ctrl) => (
-                  <label key={ctrl.label} className="flex flex-col items-center gap-1">
-                    <span className="text-[9px] font-semibold text-slate-400">{ctrl.label}</span>
-                    <input
-                      type="range"
-                      min={ctrl.min}
-                      max={ctrl.max}
-                      step={ctrl.step}
-                      value={ctrl.val}
-                      onChange={(e) => ctrl.onChange(parseFloat(e.target.value))}
-                      className="w-full accent-cyan-400 cursor-pointer"
-                    />
-                    <span className="text-[9px] font-mono tabular-nums text-cyan-300">
-                      {ctrl.label === 'PITCH' ? `${ctrl.val >= 0 ? '+' : ''}${ctrl.val}%` : ctrl.val.toFixed(ctrl.step < 1 ? 1 : 0)}
+              <div className="bg-[#090b10] border border-white/[0.07] rounded-lg p-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/[0.06]">
+                  <div className="flex items-center gap-1.5 min-w-0 text-[9px] font-mono tabular-nums text-slate-400">
+                    <span className="font-sans font-semibold text-slate-300">3-Band EQ</span>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span className="truncate">
+                      {eqA.lowCrossoverHz ?? 230} / {eqA.midCenterHz ?? 1100} / {((eqA.highCrossoverHz ?? 4000) / 1000).toFixed(2)}k Hz
                     </span>
-                  </label>
-                ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleHarmonicEq('A')}
+                    disabled={!deckATrack}
+                    aria-pressed={eqAXoverMode === 'harmonic'}
+                    title="Toggle Harmonic EQ mode: match 3-band crossovers to Deck A's Camelot Wheel key"
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                      eqAXoverMode === 'harmonic'
+                        ? 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50'
+                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-slate-400 border-white/[0.09]'
+                    }`}
+                  >
+                    <Music className="w-2.5 h-2.5" />
+                    <span>
+                      {eqAXoverMode === 'harmonic' && deckATrack?.camelotKey
+                        ? `Harmonic · ${deckATrack.camelotKey}`
+                        : 'Harmonic'}
+                    </span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-5 gap-2">
+                  {(
+                    [
+                      { label: 'LOW', targetId: 'eq-low' as StemMixerFaderTarget, val: eqA.lowGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqA((p) => ({ ...p, lowGainDb: v })) },
+                      { label: 'MID', targetId: 'eq-mid' as StemMixerFaderTarget, val: eqA.midGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqA((p) => ({ ...p, midGainDb: v })) },
+                      { label: 'HIGH', targetId: 'eq-high' as StemMixerFaderTarget, val: eqA.highGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqA((p) => ({ ...p, highGainDb: v })) },
+                      { label: 'FILTER', targetId: null, val: eqA.filterSweep, min: -1, max: 1, step: 0.05, onChange: (v: number) => setEqA((p) => ({ ...p, filterSweep: v })) },
+                      { label: 'PITCH', targetId: null, val: deckAPitchPct, min: -16, max: 16, step: 0.5, onChange: (v: number) => setDeckAPitchPct(v) },
+                    ]
+                  ).map((ctrl) => {
+                    const deckAHasStems = Boolean(deckATrack && sourceStemsByTrack[deckATrack.id] && deckAStemRoutingEnabled);
+                    const mappedStems =
+                      deckAHasStems && ctrl.targetId
+                        ? SOURCE_STEM_META.filter((m) => deckAStemRouting[m.id].mappedTarget === ctrl.targetId)
+                        : [];
+                    return (
+                      <label key={ctrl.label} className="flex flex-col items-center gap-1">
+                        <span className="text-[9px] font-semibold text-slate-400 flex items-center gap-0.5">
+                          <span>{ctrl.label}</span>
+                        </span>
+                        {mappedStems.length > 0 && (
+                          <span className="text-[8px] font-mono font-bold text-emerald-300 truncate max-w-full">
+                            {mappedStems.map((m) => m.shortLabel).join('+')}
+                          </span>
+                        )}
+                        <input
+                          type="range"
+                          min={ctrl.min}
+                          max={ctrl.max}
+                          step={ctrl.step}
+                          value={ctrl.val}
+                          onChange={(e) => ctrl.onChange(parseFloat(e.target.value))}
+                          className={`w-full cursor-pointer ${mappedStems.length > 0 ? 'accent-emerald-400' : 'accent-cyan-400'}`}
+                        />
+                        <span
+                          className={`text-[9px] font-mono tabular-nums ${
+                            ctrl.label === 'PITCH' && deckAPitchLock
+                              ? 'text-emerald-300'
+                              : mappedStems.length > 0
+                                ? 'text-emerald-300'
+                                : 'text-cyan-300'
+                          }`}
+                        >
+                          {ctrl.label === 'PITCH'
+                            ? `${ctrl.val >= 0 ? '+' : ''}${ctrl.val}%${deckAPitchLock ? ' · KEY' : ''}`
+                            : mappedStems.length > 0 && ctrl.val <= -17.5
+                              ? 'KILL'
+                              : ctrl.val.toFixed(ctrl.step < 1 ? 1 : 0)}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Deck A Lyrics & Mix-Out Cue Drawer */}
@@ -11411,6 +14214,70 @@ export function DjStudioModal({
                 </div>
               </div>
 
+              {/* Beat-Synced Audible Metronome Click Track */}
+              <div className="bg-[#090b10] border border-white/[0.08] rounded-lg p-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                    Metronome
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {[0, 1, 2, 3].map((beatIdx) => (
+                      <span
+                        key={beatIdx}
+                        ref={(el) => {
+                          metronomeMixerBeatPipsRef.current[beatIdx] = el;
+                        }}
+                        className="w-1.5 h-1.5 rounded-full bg-slate-600 opacity-20"
+                      />
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={toggleMetronome}
+                    aria-pressed={metronomeEnabled}
+                    title={`Audible click track locked to ${detectedMasterBpm.toFixed(1)} BPM`}
+                    className={`flex-1 py-1 px-1.5 rounded text-[10px] font-mono font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                      metronomeEnabled
+                        ? 'bg-amber-400 text-[#090b10] border-amber-300'
+                        : 'bg-white/[0.05] text-slate-300 border-white/[0.1] hover:bg-white/[0.1]'
+                    }`}
+                  >
+                    {metronomeEnabled ? `ON · ${detectedMasterBpm.toFixed(1)}` : 'Click OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMetronomeAccentDownbeat((v) => !v)}
+                    aria-pressed={metronomeAccentDownbeat}
+                    title="Accent Beat 1 downbeat click"
+                    className={`px-1.5 py-1 rounded text-[9px] font-mono font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                      metronomeAccentDownbeat
+                        ? 'bg-cyan-400/20 text-cyan-200 border-cyan-400/45'
+                        : 'bg-white/[0.04] text-slate-500 border-white/[0.08] hover:text-slate-300'
+                    }`}
+                  >
+                    1&gt;
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Volume2 className="w-3 h-3 text-slate-400 shrink-0" />
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={metronomeVolume}
+                    onChange={(e) => setMetronomeVolume(parseFloat(e.target.value))}
+                    aria-label="Metronome click volume"
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                  <span className="text-[9px] font-mono tabular-nums text-slate-400 w-7 text-right shrink-0">
+                    {Math.round(metronomeVolume * 100)}%
+                  </span>
+                </div>
+              </div>
+
               {/* Quick EQ Kill & Reset */}
               <div className="space-y-1.5">
                 <div className="text-[9px] uppercase tracking-wider text-center text-slate-500">
@@ -11436,6 +14303,49 @@ export function DjStudioModal({
                 >
                   Reset EQs
                 </button>
+              </div>
+
+              {/* Track Deck Channel Faders (Deck A & Deck B) */}
+              <div className="bg-[#090b10] border border-white/[0.08] rounded-lg p-2 space-y-2">
+                <div className="text-[9px] font-bold uppercase tracking-wider text-center text-slate-400">
+                  Deck Faders
+                </div>
+                <label className="block space-y-0.5">
+                  <div className="flex items-center justify-between text-[9px] font-mono">
+                    <span className="text-cyan-300 font-bold">CH A</span>
+                    <span className="text-slate-300 tabular-nums">
+                      {Math.round(deckAVolume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.2}
+                    step={0.02}
+                    value={deckAVolume}
+                    onChange={(e) => setDeckAVolume(parseFloat(e.target.value))}
+                    aria-label="Deck A channel volume fader"
+                    className="w-full accent-cyan-400 cursor-pointer"
+                  />
+                </label>
+                <label className="block space-y-0.5">
+                  <div className="flex items-center justify-between text-[9px] font-mono">
+                    <span className="text-amber-300 font-bold">CH B</span>
+                    <span className="text-slate-300 tabular-nums">
+                      {Math.round(deckBVolume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.2}
+                    step={0.02}
+                    value={deckBVolume}
+                    onChange={(e) => setDeckBVolume(parseFloat(e.target.value))}
+                    aria-label="Deck B channel volume fader"
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </label>
               </div>
 
               {/* Interactive Crossfader */}
@@ -11657,14 +14567,88 @@ export function DjStudioModal({
                       })()}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleSyncDeckBpm('B')}
-                      disabled={!deckATrack || !deckBTrack}
-                      className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 cursor-pointer disabled:opacity-35 shrink-0"
-                    >
-                      SYNC
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDeckPitchLock('B')}
+                        disabled={!deckBTrack}
+                        aria-pressed={deckBPitchLock}
+                        title="Pitch Lock (Master Tempo): keep Deck B's original musical key during pitch shifting & vinyl scratching"
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                          deckBPitchLock
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                            : 'bg-white/[0.05] hover:bg-white/[0.1] text-slate-400 border-white/[0.1]'
+                        }`}
+                      >
+                        {deckBPitchLock ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
+                        <span>Pitch Lock</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSourceStemDeck('B');
+                          sourceStemLabRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          });
+                          if (deckBTrack && !sourceStemsByTrack[deckBTrack.id]) {
+                            void handleSeparateSourceStems('B');
+                          }
+                        }}
+                        disabled={!deckBTrack || isSeparatingSourceStems}
+                        title="Split Deck B into Drums, Bass, Vocals & Melodic stems with on-browser TensorFlow.js AI and map them to mixer faders"
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                          deckBTrack && sourceStemsByTrack[deckBTrack.id]
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                            : 'bg-white/[0.05] hover:bg-emerald-500/15 text-slate-300 hover:text-emerald-200 border-white/[0.1]'
+                        }`}
+                      >
+                        <Sliders className="w-2.5 h-2.5" />
+                        <span>
+                          {deckBTrack && sourceStemsByTrack[deckBTrack.id]
+                            ? 'AI Stems'
+                            : 'Split 4 Stems'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBeatSepDeck('B');
+                          beatSwapLabRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          });
+                          if (deckBTrack && !beatSepStemsByTrack[deckBTrack.id]) {
+                            void handleSeparateDeckBeats('B');
+                          }
+                        }}
+                        disabled={!deckBTrack || isSeparatingBeats}
+                        title="Separate Deck B audio from beats and layer a unique custom drum groove"
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                          deckBTrack && beatSepStemsByTrack[deckBTrack.id]
+                            ? 'bg-violet-500/20 text-violet-200 border-violet-400/50'
+                            : 'bg-white/[0.05] hover:bg-violet-500/15 text-slate-300 hover:text-violet-200 border-white/[0.1]'
+                        }`}
+                      >
+                        <Layers className="w-2.5 h-2.5" />
+                        <span>
+                          {deckBTrack && beatSepStemsByTrack[deckBTrack.id]
+                            ? 'Beat Swap'
+                            : 'Split Beats'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSyncDeckBpm('B')}
+                        disabled={!deckATrack || !deckBTrack}
+                        className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35"
+                      >
+                        SYNC
+                      </button>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -11699,7 +14683,19 @@ export function DjStudioModal({
                       <button
                         key={lb}
                         type="button"
-                        onClick={() => setDeckBLoopBeats((cur) => (cur === lb ? 0 : lb))}
+                        onClick={() => {
+                          const nextLoop = deckBLoopBeats === lb ? 0 : lb;
+                          deckBLoopBeatsRef.current = nextLoop;
+                          setDeckBLoopBeats(nextLoop);
+                          if (nextLoop > 0 && syncToBeatGrid && !deckBTransientSeek && deckBTrack) {
+                            const snapped = snapTimeToTrackBeatGrid(deckBTrack, deckBTimeRef.current);
+                            deckBTimeRef.current = snapped;
+                            setDeckBTime(snapped);
+                            if (deckBPlaying) {
+                              void startLiveDeckFromTime('B', snapped);
+                            }
+                          }
+                        }}
                         disabled={!deckBTrack}
                         className={`px-2 py-1 rounded-md text-[10px] font-mono border cursor-pointer disabled:opacity-40 ${
                           deckBLoopBeats === lb
@@ -11960,22 +14956,25 @@ export function DjStudioModal({
                       type="button"
                       disabled={!deckBTrack}
                       onClick={() => {
-                        if (deckBTransientSeek) {
+                        if (deckBTransientSeek || !syncToBeatGrid) {
+                          deckBTransientSeekRef.current = false;
+                          syncToBeatGridRef.current = true;
                           setDeckBTransientSeek(false);
                           if (!syncToBeatGrid) setSyncToBeatGrid(true);
                           handleSnapDeckPlayheadToBeatGrid('B');
                         } else {
+                          deckBTransientSeekRef.current = true;
                           setDeckBTransientSeek(true);
                         }
                       }}
-                      title="Toggle Beat-Grid quantized waveform seeking vs Free Millisecond seeking"
-                      className={`px-1.5 py-0.5 rounded font-mono text-[8.5px] border cursor-pointer disabled:opacity-35 ${
+                      title="Toggle Snap-to-Grid quantized waveform alignment vs Free Millisecond seeking"
+                      className={`px-1.5 py-0.5 rounded font-mono text-[8.5px] border cursor-pointer disabled:opacity-35 whitespace-nowrap ${
                         deckBTransientSeek || !syncToBeatGrid
                           ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
                           : 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
                       }`}
                     >
-                      {deckBTransientSeek || !syncToBeatGrid ? 'Free ms' : 'Beat Snap'}
+                      {deckBTransientSeek || !syncToBeatGrid ? 'Free ms' : 'Snap-to-Grid'}
                     </button>
                     <button
                       type="button"
@@ -12083,6 +15082,8 @@ export function DjStudioModal({
                   nudgeAccumMs={deckBNudgeMs}
                   nudgeFlash={deckBNudgeFlash}
                   harmonicCompatibility={deckATrack && deckBTrack ? harmonicComparison : null}
+                  harmonicLibraryCue={deckBHarmonicLibraryCue}
+                  phaseAlignment={deckBPhaseAlignment}
                   spectrogramMode={spectrogramMode}
                   loopWindowStartSec={
                     deckBTrack && deckBLoopBeats > 0
@@ -12284,32 +15285,86 @@ export function DjStudioModal({
               </div>
 
               {/* Deck B EQ + Filter + Pitch */}
-              <div className="grid grid-cols-5 gap-2 bg-[#090b10] border border-white/[0.07] rounded-lg p-2">
-                {(
-                  [
-                    { label: 'LOW', val: eqB.lowGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqB((p) => ({ ...p, lowGainDb: v })) },
-                    { label: 'MID', val: eqB.midGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqB((p) => ({ ...p, midGainDb: v })) },
-                    { label: 'HIGH', val: eqB.highGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqB((p) => ({ ...p, highGainDb: v })) },
-                    { label: 'FILTER', val: eqB.filterSweep, min: -1, max: 1, step: 0.05, onChange: (v: number) => setEqB((p) => ({ ...p, filterSweep: v })) },
-                    { label: 'PITCH', val: deckBPitchPct, min: -16, max: 16, step: 0.5, onChange: (v: number) => setDeckBPitchPct(v) },
-                  ]
-                ).map((ctrl) => (
-                  <label key={ctrl.label} className="flex flex-col items-center gap-1">
-                    <span className="text-[9px] font-semibold text-slate-400">{ctrl.label}</span>
-                    <input
-                      type="range"
-                      min={ctrl.min}
-                      max={ctrl.max}
-                      step={ctrl.step}
-                      value={ctrl.val}
-                      onChange={(e) => ctrl.onChange(parseFloat(e.target.value))}
-                      className="w-full accent-amber-400 cursor-pointer"
-                    />
-                    <span className="text-[9px] font-mono tabular-nums text-amber-300">
-                      {ctrl.label === 'PITCH' ? `${ctrl.val >= 0 ? '+' : ''}${ctrl.val}%` : ctrl.val.toFixed(ctrl.step < 1 ? 1 : 0)}
+              <div className="bg-[#090b10] border border-white/[0.07] rounded-lg p-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/[0.06]">
+                  <div className="flex items-center gap-1.5 min-w-0 text-[9px] font-mono tabular-nums text-slate-400">
+                    <span className="font-sans font-semibold text-slate-300">3-Band EQ</span>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span className="truncate">
+                      {eqB.lowCrossoverHz ?? 230} / {eqB.midCenterHz ?? 1100} / {((eqB.highCrossoverHz ?? 4000) / 1000).toFixed(2)}k Hz
                     </span>
-                  </label>
-                ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleHarmonicEq('B')}
+                    disabled={!deckBTrack}
+                    aria-pressed={eqBXoverMode === 'harmonic'}
+                    title="Toggle Harmonic EQ mode: match 3-band crossovers to Deck B's Camelot Wheel key"
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                      eqBXoverMode === 'harmonic'
+                        ? 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50'
+                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-slate-400 border-white/[0.09]'
+                    }`}
+                  >
+                    <Music className="w-2.5 h-2.5" />
+                    <span>
+                      {eqBXoverMode === 'harmonic' && deckBTrack?.camelotKey
+                        ? `Harmonic · ${deckBTrack.camelotKey}`
+                        : 'Harmonic'}
+                    </span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-5 gap-2">
+                  {(
+                    [
+                      { label: 'LOW', targetId: 'eq-low' as StemMixerFaderTarget, val: eqB.lowGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqB((p) => ({ ...p, lowGainDb: v })) },
+                      { label: 'MID', targetId: 'eq-mid' as StemMixerFaderTarget, val: eqB.midGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqB((p) => ({ ...p, midGainDb: v })) },
+                      { label: 'HIGH', targetId: 'eq-high' as StemMixerFaderTarget, val: eqB.highGainDb, min: -18, max: 9, step: 1, onChange: (v: number) => setEqB((p) => ({ ...p, highGainDb: v })) },
+                      { label: 'FILTER', targetId: null, val: eqB.filterSweep, min: -1, max: 1, step: 0.05, onChange: (v: number) => setEqB((p) => ({ ...p, filterSweep: v })) },
+                      { label: 'PITCH', targetId: null, val: deckBPitchPct, min: -16, max: 16, step: 0.5, onChange: (v: number) => setDeckBPitchPct(v) },
+                    ]
+                  ).map((ctrl) => {
+                    const deckBHasStems = Boolean(deckBTrack && sourceStemsByTrack[deckBTrack.id] && deckBStemRoutingEnabled);
+                    const mappedStems =
+                      deckBHasStems && ctrl.targetId
+                        ? SOURCE_STEM_META.filter((m) => deckBStemRouting[m.id].mappedTarget === ctrl.targetId)
+                        : [];
+                    return (
+                      <label key={ctrl.label} className="flex flex-col items-center gap-1">
+                        <span className="text-[9px] font-semibold text-slate-400">{ctrl.label}</span>
+                        {mappedStems.length > 0 && (
+                          <span className="text-[8px] font-mono font-bold text-emerald-300 truncate max-w-full">
+                            {mappedStems.map((m) => m.shortLabel).join('+')}
+                          </span>
+                        )}
+                        <input
+                          type="range"
+                          min={ctrl.min}
+                          max={ctrl.max}
+                          step={ctrl.step}
+                          value={ctrl.val}
+                          onChange={(e) => ctrl.onChange(parseFloat(e.target.value))}
+                          className={`w-full cursor-pointer ${mappedStems.length > 0 ? 'accent-emerald-400' : 'accent-amber-400'}`}
+                        />
+                        <span
+                          className={`text-[9px] font-mono tabular-nums ${
+                            ctrl.label === 'PITCH' && deckBPitchLock
+                              ? 'text-emerald-300'
+                              : mappedStems.length > 0
+                                ? 'text-emerald-300'
+                                : 'text-amber-300'
+                          }`}
+                        >
+                          {ctrl.label === 'PITCH'
+                            ? `${ctrl.val >= 0 ? '+' : ''}${ctrl.val}%${deckBPitchLock ? ' · KEY' : ''}`
+                            : mappedStems.length > 0 && ctrl.val <= -17.5
+                              ? 'KILL'
+                              : ctrl.val.toFixed(ctrl.step < 1 ? 1 : 0)}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Deck B Lyrics & Mix-In Cue Drawer */}
@@ -12393,6 +15448,365 @@ export function DjStudioModal({
               </div>
             </div>
           </div>
+
+          {/* AI SOURCE STEM SPLITTER: Separate Drums, Bass, Vocals & Melodic via TensorFlow.js & Map to Mixer Deck Faders */}
+          {(() => {
+            const activeStemTrack = sourceStemDeck === 'A' ? deckATrack : deckBTrack;
+            const activeSourceStems = activeStemTrack
+              ? sourceStemsByTrack[activeStemTrack.id] ?? null
+              : null;
+            const activeRouting = sourceStemDeck === 'A' ? deckAStemRouting : deckBStemRouting;
+            const setActiveRouting =
+              sourceStemDeck === 'A' ? setDeckAStemRouting : setDeckBStemRouting;
+            const routingEnabled =
+              sourceStemDeck === 'A' ? deckAStemRoutingEnabled : deckBStemRoutingEnabled;
+            const activeDeckVol = sourceStemDeck === 'A' ? deckAVolume : deckBVolume;
+            const activeDeckEq = sourceStemDeck === 'A' ? eqA : eqB;
+            const effectiveGains = resolveDeckStemEffectiveGains({
+              routing: activeRouting,
+              deckChannelFader: activeDeckVol,
+              eqLowDb: activeDeckEq.lowGainDb,
+              eqMidDb: activeDeckEq.midGainDb,
+              eqHighDb: activeDeckEq.highGainDb,
+            });
+
+            return (
+              <div
+                ref={sourceStemLabRef}
+                className="bg-[#121620] border border-emerald-400/30 rounded-xl p-3 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500/25 to-cyan-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0">
+                      <Sliders className="w-4 h-4 text-emerald-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xs font-semibold text-slate-100">
+                          AI Source Stem Splitter &amp; Mixer Fader Mapping
+                        </h3>
+                        {activeSourceStems && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[9.5px] font-mono font-bold text-emerald-200">
+                            {activeSourceStems.aiBackend}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-400 truncate">
+                        On-browser TensorFlow.js neural separation into Drums, Bass, Vocals &amp; Melodic stems routed independently to your track deck faders
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="flex items-center p-0.5 rounded-lg bg-[#090b10] border border-white/[0.08]">
+                      {(['A', 'B'] as const).map((d) => {
+                        const t = d === 'A' ? deckATrack : deckBTrack;
+                        const hasSplit = Boolean(t && sourceStemsByTrack[t.id]);
+                        return (
+                          <button
+                            key={d}
+                            type="button"
+                            disabled={!t}
+                            onClick={() => setSourceStemDeck(d)}
+                            className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer whitespace-nowrap disabled:opacity-35 ${
+                              sourceStemDeck === d
+                                ? d === 'A'
+                                  ? 'bg-cyan-500/25 text-cyan-200'
+                                  : 'bg-amber-500/25 text-amber-200'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Deck {d}
+                            {hasSplit ? ' · 4 Stems' : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {activeSourceStems && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDeckStemRouting(sourceStemDeck)}
+                        aria-pressed={routingEnabled}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-semibold border cursor-pointer whitespace-nowrap shrink-0 ${
+                          routingEnabled
+                            ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                            : 'bg-white/[0.05] border-white/[0.1] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {routingEnabled ? 'Live Stems ON' : 'Live Stems Bypassed'}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={!activeStemTrack || isSeparatingSourceStems}
+                      onClick={() => void handleSeparateSourceStems(sourceStemDeck)}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-[#090b10] flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      {isSeparatingSourceStems ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <AudioWaveform className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isSeparatingSourceStems
+                          ? 'Separating...'
+                          : activeSourceStems
+                            ? 'Re-Split Stems'
+                            : 'Split 4 Stems (AI)'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {sourceStemProgress && (
+                  <div className="bg-[#090b10] border border-emerald-400/30 rounded-lg px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-emerald-200 font-medium">
+                        {sourceStemProgress.stage}
+                      </span>
+                      <span className="font-mono tabular-nums text-emerald-300">
+                        {sourceStemProgress.pct}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded bg-white/[0.06] overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-[width] duration-150"
+                        style={{ width: `${Math.max(4, sourceStemProgress.pct)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!activeStemTrack ? (
+                  <div className="py-4 text-center text-[11px] text-slate-400 bg-[#090b10] border border-dashed border-white/[0.08] rounded-lg">
+                    Import or load an audio/video track onto Deck A or Deck B to separate Drums, Bass, Vocals, and Melodic stems.
+                  </div>
+                ) : !activeSourceStems ? (
+                  <div className="px-3 py-3 bg-[#090b10] border border-white/[0.08] rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                    <span>
+                      Ready to run TensorFlow.js 4-stem separation on{' '}
+                      <strong className="text-white">{activeStemTrack.title}</strong> and route stems to Deck {sourceStemDeck} mixer faders.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSeparatingSourceStems}
+                      onClick={() => void handleSeparateSourceStems(sourceStemDeck)}
+                      className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/40 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Run Stem Splitter
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {/* Quick Stem-to-Deck Fader Mapping Presets */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-[#090b10] border border-white/[0.08] rounded-lg px-2.5 py-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                          Deck {sourceStemDeck} Fader Map Presets:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveRouting(createDefaultDeckStemRouting('eq-3band'))
+                          }
+                          className="px-2 py-0.5 rounded text-[9.5px] font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 cursor-pointer whitespace-nowrap"
+                        >
+                          Neural 3-Band EQ (DRM/BAS→LOW · MEL→MID · VOX→HIGH)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveRouting(createDefaultDeckStemRouting('acapella-focus'))
+                          }
+                          className="px-2 py-0.5 rounded text-[9.5px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-200 cursor-pointer whitespace-nowrap"
+                        >
+                          Pin Vocals Independent
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveRouting(createDefaultDeckStemRouting('deck-fader'))
+                          }
+                          className="px-2 py-0.5 rounded text-[9.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-slate-300 cursor-pointer whitespace-nowrap"
+                        >
+                          All → Deck Ch Fader
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBouncingSourceStemMix}
+                          onClick={() => void handleBounceSourceStemMix(sourceStemDeck, 'deck')}
+                          className="px-2 py-1 rounded text-[10px] font-semibold bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.12] text-slate-100 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                        >
+                          {isBouncingSourceStemMix
+                            ? 'Rendering...'
+                            : `Save Mix to Deck ${sourceStemDeck}`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBouncingSourceStemMix || isExporting}
+                          onClick={() =>
+                            void handleBounceSourceStemMix(sourceStemDeck, 'apply-main')
+                          }
+                          className="px-2.5 py-1 rounded text-[10px] font-semibold bg-gradient-to-r from-emerald-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 text-[#090b10] cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                        >
+                          Apply Stem Mix to Studio
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 4 Independent Stem Faders & Mixer Fader Mapping Cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                      {SOURCE_STEM_META.map((meta) => {
+                        const cfg = activeRouting[meta.id];
+                        const effGain = effectiveGains[meta.id];
+                        const peaks = activeSourceStems.peaks[meta.id] ?? [];
+                        return (
+                          <div
+                            key={meta.id}
+                            style={{ borderColor: `${meta.accentHex}44` }}
+                            className="bg-[#090b10] border rounded-lg p-2.5 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  style={{ backgroundColor: meta.accentHex }}
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                />
+                                <span className="text-[11px] font-bold text-slate-100 truncate">
+                                  {meta.label}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveRouting((prev) => ({
+                                      ...prev,
+                                      [meta.id]: {
+                                        ...prev[meta.id],
+                                        muted: !prev[meta.id].muted,
+                                      },
+                                    }))
+                                  }
+                                  title={`Mute ${meta.label} stem`}
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border cursor-pointer ${
+                                    cfg.muted
+                                      ? 'bg-rose-500/25 border-rose-400/55 text-rose-200'
+                                      : 'bg-white/[0.04] border-white/[0.08] text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  M
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveRouting((prev) => ({
+                                      ...prev,
+                                      [meta.id]: {
+                                        ...prev[meta.id],
+                                        solo: !prev[meta.id].solo,
+                                      },
+                                    }))
+                                  }
+                                  title={`Solo ${meta.label} stem`}
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border cursor-pointer ${
+                                    cfg.solo
+                                      ? 'bg-amber-400 text-[#090b10] border-amber-300'
+                                      : 'bg-white/[0.04] border-white/[0.08] text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  S
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Stem Waveform Strip */}
+                            <div className="h-7 rounded bg-[#06080c] border border-white/[0.06] px-1 flex items-center gap-px overflow-hidden">
+                              {peaks.slice(0, 48).map((pk, idx) => (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    height: `${Math.max(10, Math.round(pk * 100))}%`,
+                                    backgroundColor:
+                                      effGain <= 0.02 ? '#334155' : meta.accentHex,
+                                    opacity: effGain <= 0.02 ? 0.45 : 0.85,
+                                  }}
+                                  className="flex-1 rounded-t-[2px]"
+                                />
+                              ))}
+                            </div>
+
+                            {/* Independent Stem Level Trim */}
+                            <label className="block space-y-0.5">
+                              <div className="flex items-center justify-between text-[9px] font-mono">
+                                <span className="text-slate-400">STEM TRIM</span>
+                                <span
+                                  style={{ color: effGain <= 0.02 ? '#94a3b8' : meta.accentHex }}
+                                  className="font-semibold tabular-nums"
+                                >
+                                  {Math.round(cfg.gain * 100)}% (Out {Math.round(effGain * 100)}%)
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1.5}
+                                step={0.02}
+                                value={cfg.gain}
+                                aria-label={`Deck ${sourceStemDeck} ${meta.label} stem level`}
+                                onChange={(e) => {
+                                  const nextGain = parseFloat(e.target.value);
+                                  setActiveRouting((prev) => ({
+                                    ...prev,
+                                    [meta.id]: { ...prev[meta.id], gain: nextGain },
+                                  }));
+                                }}
+                                style={{ accentColor: meta.accentHex }}
+                                className="w-full cursor-pointer"
+                              />
+                            </label>
+
+                            {/* Mixer Track Deck Fader Mapping Selector */}
+                            <label className="block space-y-1">
+                              <span className="block text-[9px] font-mono uppercase text-slate-400">
+                                Map to Deck {sourceStemDeck} Fader
+                              </span>
+                              <select
+                                value={cfg.mappedTarget}
+                                aria-label={`Map Deck ${sourceStemDeck} ${meta.label} stem to mixer fader`}
+                                onChange={(e) => {
+                                  const nextTarget = e.target.value as StemMixerFaderTarget;
+                                  setActiveRouting((prev) => ({
+                                    ...prev,
+                                    [meta.id]: {
+                                      ...prev[meta.id],
+                                      mappedTarget: nextTarget,
+                                    },
+                                  }));
+                                }}
+                                className="w-full bg-[#121620] border border-white/[0.12] rounded px-2 py-1 text-[10px] font-medium text-slate-100 cursor-pointer focus:outline-none focus:border-emerald-400"
+                              >
+                                {STEM_FADER_TARGET_OPTIONS.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* FILTER & FX RACK: BPM-Synced Auto-Filter Sweep, Ping-Pong Beat Delay & Beat Gater (MIDI-Mappable) */}
           <div className="bg-[#121620] border border-fuchsia-400/25 rounded-xl p-3 space-y-3">
@@ -13277,25 +16691,38 @@ export function DjStudioModal({
               </div>
             </div>
 
-            {/* Module 5: Per-Deck 3-Band EQ Sliders & BPM-Calibrated Crossover Frequencies */}
+            {/* Module 5: Per-Deck 3-Band EQ Sliders & BPM / Harmonic Crossover Calibration */}
             <div className="bg-[#090b10] border border-white/[0.08] rounded-lg p-2.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-200">
-                    5 · Per-Deck 3-Band EQ &amp; BPM Auto-Calibrated Crossovers
+                    5 · Per-Deck 3-Band EQ &amp; Auto-Calibrated Crossovers
                   </span>
                   <span className="text-[10px] text-slate-400">
-                    Sculpts Low, Mid, High shelves with crossover points tailored to each track&apos;s BPM
+                    Sculpts Low, Mid, High shelves tuned to track BPM or Camelot Wheel harmonic key
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => handleCalibrateDeckCrossovers('both')}
-                    className="px-2 py-1 rounded text-[10px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 cursor-pointer flex items-center gap-1"
+                    onClick={() => handleToggleHarmonicEq('both')}
+                    aria-pressed={eqAXoverMode === 'harmonic' && eqBXoverMode === 'harmonic'}
+                    className={`px-2 py-1 rounded text-[10px] font-semibold border cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                      eqAXoverMode === 'harmonic' && eqBXoverMode === 'harmonic'
+                        ? 'bg-fuchsia-500/20 border-fuchsia-400/50 text-fuchsia-200'
+                        : 'bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.09] text-slate-300'
+                    }`}
+                  >
+                    <Music className="w-3 h-3" />
+                    <span>Harmonic Mode</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCalibrateDeckCrossovers('both', 'bpm')}
+                    className="px-2 py-1 rounded text-[10px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
                     <Wand2 className="w-3 h-3" />
-                    <span>Auto-Calibrate Both</span>
+                    <span>BPM Auto-Xover</span>
                   </button>
                   <button
                     type="button"
@@ -13303,7 +16730,7 @@ export function DjStudioModal({
                       setEqA((p) => ({ ...p, lowGainDb: 0, midGainDb: 0, highGainDb: 0 }));
                       setEqB((p) => ({ ...p, lowGainDb: 0, midGainDb: 0, highGainDb: 0 }));
                     }}
-                    className="px-2 py-1 rounded text-[10px] font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-slate-300 cursor-pointer"
+                    className="px-2 py-1 rounded text-[10px] font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-slate-300 cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Flat Both EQs
                   </button>
@@ -13317,9 +16744,13 @@ export function DjStudioModal({
                       deck: 'A' as const,
                       eq: eqA,
                       setEq: setEqA,
-                      autoXover: eqAAutoXover,
-                      setAutoXover: setEqAAutoXover,
+                      xoverMode: eqAXoverMode,
+                      setXoverMode: setEqAXoverMode,
                       bpm: deckALiveBpm ?? detectedMasterBpm,
+                      camelotKey: deckATrack?.camelotKey,
+                      musicalKey: deckATrack?.musicalKey,
+                      pitchPct: deckAPitchPct,
+                      pitchLock: deckAPitchLock,
                       hasTrack: Boolean(deckATrack),
                       trackTitle: deckATrack?.title,
                       accentBorder: 'border-cyan-400/25',
@@ -13331,9 +16762,13 @@ export function DjStudioModal({
                       deck: 'B' as const,
                       eq: eqB,
                       setEq: setEqB,
-                      autoXover: eqBAutoXover,
-                      setAutoXover: setEqBAutoXover,
+                      xoverMode: eqBXoverMode,
+                      setXoverMode: setEqBXoverMode,
                       bpm: deckBLiveBpm ?? detectedMasterBpm,
+                      camelotKey: deckBTrack?.camelotKey,
+                      musicalKey: deckBTrack?.musicalKey,
+                      pitchPct: deckBPitchPct,
+                      pitchLock: deckBPitchLock,
                       hasTrack: Boolean(deckBTrack),
                       trackTitle: deckBTrack?.title,
                       accentBorder: 'border-amber-400/25',
@@ -13343,7 +16778,14 @@ export function DjStudioModal({
                     },
                   ] as const
                 ).map((cfg) => {
-                  const calibration = computeBpmCalibratedEqCrossovers(cfg.bpm);
+                  const calibration =
+                    cfg.xoverMode === 'harmonic'
+                      ? computeHarmonicEqCrossovers(cfg.camelotKey, {
+                          bpm: cfg.bpm,
+                          pitchPct: cfg.pitchPct,
+                          pitchLock: cfg.pitchLock,
+                        })
+                      : computeBpmCalibratedEqCrossovers(cfg.bpm);
                   const lowHz = cfg.eq.lowCrossoverHz ?? calibration.lowCrossoverHz;
                   const midHz = cfg.eq.midCenterHz ?? calibration.midCenterHz;
                   const highHz = cfg.eq.highCrossoverHz ?? calibration.highCrossoverHz;
@@ -13358,9 +16800,17 @@ export function DjStudioModal({
                           <div className="flex items-center gap-2 text-[11px] font-semibold text-slate-100">
                             <span className={cfg.accentText}>Deck {cfg.deck} EQ</span>
                             <span className="text-[10px] font-mono tabular-nums text-slate-400">
-                              {cfg.hasTrack ? `${cfg.bpm.toFixed(1)} BPM` : 'Master Ref'}
-                              <span className="mx-1 text-slate-600">·</span>
-                              {calibration.voicingLabel}
+                              {cfg.xoverMode === 'harmonic' ? (
+                                <span className="text-fuchsia-300">{calibration.voicingLabel}</span>
+                              ) : cfg.xoverMode === 'manual' ? (
+                                'Manual Crossovers'
+                              ) : (
+                                <>
+                                  {cfg.hasTrack ? `${cfg.bpm.toFixed(1)} BPM` : 'Master Ref'}
+                                  <span className="mx-1 text-slate-600">·</span>
+                                  {calibration.voicingLabel}
+                                </>
+                              )}
                             </span>
                           </div>
                           {cfg.trackTitle && (
@@ -13371,29 +16821,49 @@ export function DjStudioModal({
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!cfg.autoXover) {
-                                handleCalibrateDeckCrossovers(cfg.deck);
-                              } else {
-                                cfg.setAutoXover(false);
-                              }
-                            }}
-                            title="Automatically tune Low, Mid, and High crossover points from track BPM"
-                            className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold border cursor-pointer flex items-center gap-1 ${
-                              cfg.autoXover
-                                ? cfg.activeBtn
-                                : 'bg-white/[0.04] border-white/[0.09] text-slate-400 hover:text-slate-200'
-                            }`}
+                          <div
+                            role="group"
+                            aria-label={`Deck ${cfg.deck} EQ crossover mode`}
+                            className="flex items-center p-0.5 rounded bg-[#090b10] border border-white/[0.08]"
                           >
-                            {cfg.autoXover ? (
-                              <Lock className="w-2.5 h-2.5" />
-                            ) : (
-                              <Unlock className="w-2.5 h-2.5" />
-                            )}
-                            <span>{cfg.autoXover ? 'BPM Xover' : 'Manual Hz'}</span>
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCalibrateDeckCrossovers(cfg.deck, 'bpm')}
+                              title="Tune Low, Mid, and High crossovers from track BPM"
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                                cfg.xoverMode === 'bpm'
+                                  ? cfg.activeBtn
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              BPM
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCalibrateDeckCrossovers(cfg.deck, 'harmonic')}
+                              title="Harmonic mode: lock Low, Mid, and High crossovers to the track's detected Camelot Wheel key"
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold cursor-pointer flex items-center gap-0.5 whitespace-nowrap shrink-0 ${
+                                cfg.xoverMode === 'harmonic'
+                                  ? 'bg-fuchsia-500/25 text-fuchsia-200 border border-fuchsia-400/45'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <Music className="w-2.5 h-2.5" />
+                              <span>Harmonic</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => cfg.setXoverMode('manual')}
+                              title="Manual crossover slider frequencies"
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                                cfg.xoverMode === 'manual'
+                                  ? 'bg-white/[0.12] text-slate-100'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              Manual
+                            </button>
+                          </div>
                           <button
                             type="button"
                             onClick={() =>
@@ -13404,7 +16874,7 @@ export function DjStudioModal({
                                 highGainDb: 0,
                               }))
                             }
-                            className="px-1.5 py-0.5 rounded text-[9.5px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-slate-300 cursor-pointer"
+                            className="px-1.5 py-0.5 rounded text-[9.5px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-slate-300 cursor-pointer whitespace-nowrap shrink-0"
                           >
                             Flat
                           </button>
@@ -13500,7 +16970,9 @@ export function DjStudioModal({
                         <label className="space-y-0.5">
                           <div className="flex items-center justify-between text-[9px] font-mono">
                             <span className="text-slate-400">LOW XOVER</span>
-                            <span className={cfg.accentText}>{lowHz} Hz</span>
+                            <span className={cfg.xoverMode === 'harmonic' ? 'text-fuchsia-300' : cfg.accentText}>
+                              {lowHz} Hz
+                            </span>
                           </div>
                           <input
                             type="range"
@@ -13511,7 +16983,7 @@ export function DjStudioModal({
                             aria-label={`Deck ${cfg.deck} Low crossover frequency`}
                             onChange={(e) => {
                               const hz = parseInt(e.target.value, 10);
-                              cfg.setAutoXover(false);
+                              cfg.setXoverMode('manual');
                               cfg.setEq((prev) => ({ ...prev, lowCrossoverHz: hz }));
                             }}
                             className={`w-full ${cfg.accentRange} cursor-pointer`}
@@ -13521,7 +16993,9 @@ export function DjStudioModal({
                         <label className="space-y-0.5">
                           <div className="flex items-center justify-between text-[9px] font-mono">
                             <span className="text-slate-400">MID PEAK</span>
-                            <span className={cfg.accentText}>{midHz} Hz</span>
+                            <span className={cfg.xoverMode === 'harmonic' ? 'text-fuchsia-300' : cfg.accentText}>
+                              {midHz} Hz
+                            </span>
                           </div>
                           <input
                             type="range"
@@ -13532,7 +17006,7 @@ export function DjStudioModal({
                             aria-label={`Deck ${cfg.deck} Mid center frequency`}
                             onChange={(e) => {
                               const hz = parseInt(e.target.value, 10);
-                              cfg.setAutoXover(false);
+                              cfg.setXoverMode('manual');
                               cfg.setEq((prev) => ({ ...prev, midCenterHz: hz }));
                             }}
                             className={`w-full ${cfg.accentRange} cursor-pointer`}
@@ -13542,7 +17016,7 @@ export function DjStudioModal({
                         <label className="space-y-0.5">
                           <div className="flex items-center justify-between text-[9px] font-mono">
                             <span className="text-slate-400">HIGH XOVER</span>
-                            <span className={cfg.accentText}>
+                            <span className={cfg.xoverMode === 'harmonic' ? 'text-fuchsia-300' : cfg.accentText}>
                               {(highHz / 1000).toFixed(2)} kHz
                             </span>
                           </div>
@@ -13555,7 +17029,7 @@ export function DjStudioModal({
                             aria-label={`Deck ${cfg.deck} High crossover frequency`}
                             onChange={(e) => {
                               const hz = parseInt(e.target.value, 10);
-                              cfg.setAutoXover(false);
+                              cfg.setXoverMode('manual');
                               cfg.setEq((prev) => ({ ...prev, highCrossoverHz: hz }));
                             }}
                             className={`w-full ${cfg.accentRange} cursor-pointer`}
@@ -13568,6 +17042,476 @@ export function DjStudioModal({
               </div>
             </div>
           </div>
+
+          {/* BEAT SEPARATOR & UNIQUE BEAT LAB: Separate Audio from Beats & Layer Unique Custom Beats */}
+          {(() => {
+            const activeSepTrack = beatSepDeck === 'A' ? deckATrack : deckBTrack;
+            const activeStems = activeSepTrack
+              ? beatSepStemsByTrack[activeSepTrack.id] ?? null
+              : null;
+            const activeKitMeta =
+              UNIQUE_BEAT_KITS.find((k) => k.id === uniqueBeatKit) ?? UNIQUE_BEAT_KITS[0];
+            const lanes: UniqueBeatLaneId[] = ['kick', 'snare', 'hat', 'accent'];
+
+            return (
+              <div
+                ref={beatSwapLabRef}
+                className="bg-[#121620] border border-violet-400/30 rounded-xl p-3 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-violet-500/25 to-cyan-500/20 border border-violet-400/40 flex items-center justify-center shrink-0">
+                      <Layers className="w-4 h-4 text-violet-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xs font-semibold text-slate-100">
+                          Beat Separator &amp; Unique Beat Lab
+                        </h3>
+                        {activeSepTrack && (
+                          <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                            Deck {beatSepDeck} · {getEffectiveBpm(activeSepTrack).toFixed(1)} BPM
+                            {activeSepTrack.camelotKey ? ` · ${activeSepTrack.camelotKey}` : ''}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-400 truncate">
+                        Separate vocals &amp; melody from original drums, then drop unique Afro-Log, Cyber Glitch, 808, or Euclidean rhythms synced to the beat grid
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="flex items-center p-0.5 rounded-lg bg-[#090b10] border border-white/[0.08]">
+                      {(['A', 'B'] as const).map((d) => {
+                        const t = d === 'A' ? deckATrack : deckBTrack;
+                        const hasStems = Boolean(t && beatSepStemsByTrack[t.id]);
+                        return (
+                          <button
+                            key={d}
+                            type="button"
+                            disabled={!t}
+                            onClick={() => {
+                              stopBeatSwapPreview();
+                              setBeatSepDeck(d);
+                            }}
+                            className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer whitespace-nowrap disabled:opacity-35 ${
+                              beatSepDeck === d
+                                ? d === 'A'
+                                  ? 'bg-cyan-500/25 text-cyan-200'
+                                  : 'bg-amber-500/25 text-amber-200'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Deck {d}
+                            {hasStems ? ' · Split' : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!activeSepTrack || isSeparatingBeats}
+                      onClick={() => void handleSeparateDeckBeats(beatSepDeck)}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-violet-500 hover:bg-violet-400 text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      {isSeparatingBeats ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <AudioWaveform className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isSeparatingBeats
+                          ? 'Separating...'
+                          : activeStems
+                            ? 'Re-Separate Stems'
+                            : 'Separate Audio & Beats'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {beatSepProgress && (
+                  <div className="bg-[#090b10] border border-violet-400/30 rounded-lg px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-violet-200 font-medium">{beatSepProgress.stage}</span>
+                      <span className="font-mono tabular-nums text-violet-300">
+                        {beatSepProgress.pct}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded bg-white/[0.06] overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-violet-400 to-cyan-400 transition-[width] duration-150"
+                        style={{ width: `${Math.max(4, beatSepProgress.pct)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!activeSepTrack ? (
+                  <div className="py-4 text-center text-[11px] text-slate-400 bg-[#090b10] border border-dashed border-white/[0.08] rounded-lg">
+                    Load an audio or video track onto Deck A or Deck B to separate its vocals/melody from its beats.
+                  </div>
+                ) : !activeStems ? (
+                  <div className="px-3 py-3 bg-[#090b10] border border-white/[0.08] rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                    <span>
+                      Ready to isolate vocals/melody from drums on{' '}
+                      <strong className="text-white">{activeSepTrack.title}</strong>.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSeparatingBeats}
+                      onClick={() => void handleSeparateDeckBeats(beatSepDeck)}
+                      className="px-2.5 py-1 rounded bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border border-violet-400/40 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Split Now
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* Separated Stems Dual Strip & Level Mixers */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                      {/* Stem 1: Audio (Vocals / Melody / Synth) */}
+                      <div className="bg-[#090b10] border border-cyan-400/25 rounded-lg p-2 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                            Audio · Vocals &amp; Melody
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setStemMelodicGain((v) => (v > 0.05 ? 0 : 1))}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border cursor-pointer ${
+                                stemMelodicGain <= 0.05
+                                  ? 'bg-rose-500/20 border-rose-400/45 text-rose-200'
+                                  : 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200'
+                              }`}
+                            >
+                              {stemMelodicGain <= 0.05 ? 'Muted' : 'Active'}
+                            </button>
+                            <span className="text-[10px] font-mono tabular-nums text-cyan-200 w-9 text-right">
+                              {Math.round(stemMelodicGain * 100)}%
+                            </span>
+                          </div>
+                        </div>
+                        <div className="h-7 rounded bg-[#06080c] border border-white/[0.06] px-1 flex items-center gap-px overflow-hidden">
+                          {activeStems.melodicPeaks.slice(0, 64).map((pk, idx) => (
+                            <div
+                              key={idx}
+                              style={{ height: `${Math.max(12, Math.round(pk * 100))}%` }}
+                              className={`flex-1 rounded-t-[2px] ${
+                                stemMelodicGain <= 0.05 ? 'bg-slate-700' : 'bg-cyan-400/75'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1.5}
+                          step={0.02}
+                          value={stemMelodicGain}
+                          aria-label="Separated melodic and vocal audio level"
+                          onChange={(e) => setStemMelodicGain(parseFloat(e.target.value))}
+                          className="w-full accent-cyan-400 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Stem 2: Original Beats (Drums / Percussion) */}
+                      <div className="bg-[#090b10] border border-amber-400/25 rounded-lg p-2 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                            Original Beats (Drums)
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setStemOrigBeatsGain(0)}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border cursor-pointer ${
+                                stemOrigBeatsGain <= 0.02
+                                  ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                                  : 'bg-white/[0.04] border-white/[0.08] text-slate-300'
+                              }`}
+                            >
+                              Strip 0%
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setStemOrigBeatsGain(0.35)}
+                              className="px-1.5 py-0.5 rounded text-[9px] font-semibold border bg-white/[0.04] border-white/[0.08] text-slate-300 hover:text-white cursor-pointer"
+                            >
+                              35%
+                            </button>
+                            <span className="text-[10px] font-mono tabular-nums text-amber-200 w-9 text-right">
+                              {Math.round(stemOrigBeatsGain * 100)}%
+                            </span>
+                          </div>
+                        </div>
+                        <div className="h-7 rounded bg-[#06080c] border border-white/[0.06] px-1 flex items-center gap-px overflow-hidden">
+                          {activeStems.beatsPeaks.slice(0, 64).map((pk, idx) => (
+                            <div
+                              key={idx}
+                              style={{ height: `${Math.max(10, Math.round(pk * 100))}%` }}
+                              className={`flex-1 rounded-t-[2px] ${
+                                stemOrigBeatsGain <= 0.02 ? 'bg-slate-700/70' : 'bg-amber-400/80'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1.5}
+                          step={0.02}
+                          value={stemOrigBeatsGain}
+                          aria-label="Original separated drum beats level"
+                          onChange={(e) => setStemOrigBeatsGain(parseFloat(e.target.value))}
+                          className="w-full accent-amber-400 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Stem 3: New Unique Beat Layer Level & Swing */}
+                      <div className="bg-[#090b10] border border-violet-400/30 rounded-lg p-2 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-violet-300">
+                            Unique Beat Layer
+                          </span>
+                          <span className="text-[10px] font-mono tabular-nums text-violet-200">
+                            {Math.round(stemNewBeatsGain * 100)}% · Swing{' '}
+                            {Math.round(uniqueBeatSwing * 100)}%
+                          </span>
+                        </div>
+                        <label className="block space-y-0.5">
+                          <div className="flex items-center justify-between text-[9px] text-slate-400">
+                            <span>New Beat Gain</span>
+                            <span className="font-mono text-violet-300">
+                              {Math.round(stemNewBeatsGain * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1.5}
+                            step={0.02}
+                            value={stemNewBeatsGain}
+                            aria-label="New unique beat layer gain"
+                            onChange={(e) => setStemNewBeatsGain(parseFloat(e.target.value))}
+                            className="w-full accent-violet-400 cursor-pointer"
+                          />
+                        </label>
+                        <label className="block space-y-0.5">
+                          <div className="flex items-center justify-between text-[9px] text-slate-400">
+                            <span>Groove Swing</span>
+                            <span className="font-mono text-cyan-300">
+                              {Math.round(uniqueBeatSwing * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={0.6}
+                            step={0.02}
+                            value={uniqueBeatSwing}
+                            aria-label="Unique beat groove swing"
+                            onChange={(e) => setUniqueBeatSwing(parseFloat(e.target.value))}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {/* Kit Selector + Unique Pattern Presets + Euclidean Generator */}
+                    <div className="bg-[#090b10] border border-white/[0.08] rounded-lg p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 mr-1">
+                            Unique Sound Kit:
+                          </span>
+                          {UNIQUE_BEAT_KITS.map((kit) => {
+                            const active = uniqueBeatKit === kit.id;
+                            return (
+                              <button
+                                key={kit.id}
+                                type="button"
+                                onClick={() => setUniqueBeatKit(kit.id)}
+                                title={kit.tagline}
+                                style={
+                                  active
+                                    ? {
+                                        borderColor: kit.accentHex,
+                                        backgroundColor: `${kit.accentHex}24`,
+                                        color: '#f8fafc',
+                                      }
+                                    : undefined
+                                }
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer whitespace-nowrap ${
+                                  active
+                                    ? ''
+                                    : 'bg-white/[0.04] border-white/[0.08] text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                {kit.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const gen = generateUniqueEuclideanPattern();
+                            setUniqueBeatPattern(gen.pattern);
+                            setUniqueBeatSwing(gen.swing);
+                            setUniqueBeatPreset('custom');
+                            setStatusMessage(
+                              `Generated ${gen.label} rhythm pattern for ${activeKitMeta.name}.`
+                            );
+                          }}
+                          className="px-2.5 py-1 rounded text-[10px] font-semibold bg-gradient-to-r from-violet-500/25 to-cyan-500/25 hover:from-violet-500/35 hover:to-cyan-500/35 text-cyan-200 border border-cyan-400/40 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Shuffle className="w-3 h-3" />
+                          <span>Generate Unique Beat</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.06]">
+                        <span className="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 mr-1">
+                          Groove Presets:
+                        </span>
+                        {UNIQUE_BEAT_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setUniqueBeatPreset(preset.id);
+                              setUniqueBeatKit(preset.recommendedKit);
+                              setUniqueBeatPattern(cloneBeatPattern(preset.pattern));
+                              setUniqueBeatSwing(preset.swing);
+                            }}
+                            className={`px-2 py-0.5 rounded text-[9.5px] font-medium border cursor-pointer whitespace-nowrap ${
+                              uniqueBeatPreset === preset.id
+                                ? 'bg-violet-500/25 border-violet-400/50 text-violet-200'
+                                : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {preset.name}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* 16-Step Beat Sequencer Grid synced to Track Beat Grid */}
+                      <div className="space-y-1 pt-1.5 border-t border-white/[0.06] overflow-x-auto">
+                        {lanes.map((lane) => (
+                          <div key={lane} className="flex items-center gap-1.5 min-w-[540px]">
+                            <span className="text-[9.5px] font-mono text-slate-300 w-20 shrink-0 truncate">
+                              {activeKitMeta.laneLabels[lane]}
+                            </span>
+                            <div className="grid grid-cols-[repeat(16,minmax(0,1fr))] gap-1 flex-1">
+                              {uniqueBeatPattern[lane].map((val, stepIdx) => {
+                                const isBeatDown = stepIdx % 4 === 0;
+                                const isCurrentStep = beatSwapPlayStep === stepIdx;
+                                return (
+                                  <button
+                                    key={stepIdx}
+                                    type="button"
+                                    onClick={() => {
+                                      setUniqueBeatPreset('custom');
+                                      setUniqueBeatPattern((prev) => {
+                                        const next = cloneBeatPattern(prev);
+                                        next[lane][stepIdx] = (prev[lane][stepIdx] + 1) % 3;
+                                        return next;
+                                      });
+                                    }}
+                                    title={`Step ${stepIdx + 1} (${activeKitMeta.laneLabels[lane]}): ${
+                                      val === 2 ? 'Accent' : val === 1 ? 'Hit' : 'Off'
+                                    } — click to cycle`}
+                                    style={
+                                      val > 0
+                                        ? {
+                                            backgroundColor:
+                                              val === 2
+                                                ? activeKitMeta.accentHex
+                                                : `${activeKitMeta.accentHex}88`,
+                                            borderColor: activeKitMeta.accentHex,
+                                          }
+                                        : undefined
+                                    }
+                                    className={`h-5 rounded-[3px] border text-[8px] font-mono transition-colors cursor-pointer ${
+                                      val > 0
+                                        ? 'text-[#090b10] font-bold'
+                                        : isBeatDown
+                                          ? 'bg-white/[0.07] border-white/[0.14] text-slate-500 hover:bg-white/[0.12]'
+                                          : 'bg-white/[0.03] border-white/[0.07] text-slate-600 hover:bg-white/[0.08]'
+                                    } ${isCurrentStep ? 'ring-1 ring-white' : ''}`}
+                                  >
+                                    {val === 2 ? '●' : val === 1 ? '•' : isBeatDown ? stepIdx / 4 + 1 : ''}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Audition & Bounce Actions */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleBeatSwapPreview()}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                            isBeatSwapPlaying
+                              ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border-rose-400/45'
+                              : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border-emerald-400/45'
+                          }`}
+                        >
+                          {isBeatSwapPlaying ? (
+                            <Square className="w-3.5 h-3.5 fill-current" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          )}
+                          <span>
+                            {isBeatSwapPlaying ? 'Stop Beat Swap Preview' : 'Audition Beat Swap'}
+                          </span>
+                        </button>
+                        <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                          {formatDjClock(isBeatSwapPlaying ? beatSwapPlayheadSec : beatSepDeck === 'A' ? deckATime : deckBTime)} /{' '}
+                          {formatDjClock(activeStems.duration)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBouncingBeatSwap}
+                          onClick={() => void handleBounceBeatSwap('deck')}
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white/[0.07] hover:bg-white/[0.12] text-slate-100 border border-white/[0.12] flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                        >
+                          {isBouncingBeatSwap ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="w-3.5 h-3.5 text-violet-300" />
+                          )}
+                          <span>Save &amp; Load to Deck {beatSepDeck}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBouncingBeatSwap || isExporting}
+                          onClick={() => void handleBounceBeatSwap('apply-main')}
+                          className="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-gradient-to-r from-violet-400 to-cyan-400 hover:from-violet-300 hover:to-cyan-300 text-[#090b10] flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                        >
+                          <Zap className="w-3.5 h-3.5" />
+                          <span>Apply to Main Studio Audio</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* MASTER OUTPUT BRICK-WALL LIMITER & AUTO PEAK-CALIBRATED GAIN */}
           <div className="bg-[#121620] border border-emerald-400/25 rounded-xl p-3 space-y-2.5">
@@ -14837,13 +18781,39 @@ export function DjStudioModal({
           )}
 
           {/* DJ Track Crate & Multi-Track Auto-Set Queue */}
-          <div className="bg-[#121620] border border-white/[0.09] rounded-xl p-3 space-y-2">
+          <div
+            ref={crateSectionRef}
+            className="bg-[#121620] border border-white/[0.09] rounded-xl p-3 space-y-2"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-semibold text-slate-100">
                   DJ Crate &amp; Auto-Set Queue ({crate.length})
                 </span>
-                <span className="text-[11px] text-slate-400">
+                {activeHarmonicSource?.track.camelotKey && (
+                  <button
+                    type="button"
+                    onClick={() => setCrateFilterHarmonicOnly((v) => !v)}
+                    aria-pressed={crateFilterHarmonicOnly}
+                    title={`Filter library to tracks compatible with ${activeHarmonicSource.isLivePlaying ? 'playing' : 'selected'} Deck ${activeHarmonicSource.deck} (${activeHarmonicSource.track.camelotKey})`}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      crateFilterHarmonicOnly
+                        ? 'bg-emerald-400/20 text-emerald-200 border-emerald-400/50'
+                        : sortedHarmonicCrateMatches.length > 0
+                          ? 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border-emerald-400/30'
+                          : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3 text-emerald-400 shrink-0" />
+                    <span>
+                      {crateFilterHarmonicOnly ? 'Showing' : 'Harmonic'} w/{' '}
+                      {activeHarmonicSource.isLivePlaying ? 'Playing' : 'Deck'}{' '}
+                      {activeHarmonicSource.deck} ({activeHarmonicSource.track.camelotKey}):{' '}
+                      {sortedHarmonicCrateMatches.length}
+                    </span>
+                  </button>
+                )}
+                <span className="text-[11px] text-slate-400 hidden lg:inline">
                   Click Deck A / B or chain all crate tracks cleanly by beats or lyrics
                 </span>
               </div>
@@ -14851,7 +18821,7 @@ export function DjStudioModal({
                 <button
                   type="button"
                   onClick={() => crateInputRef.current?.click()}
-                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 border border-white/[0.08] flex items-center gap-1 cursor-pointer"
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 border border-white/[0.08] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5 text-cyan-400" />
                   <span>Add Tracks</span>
@@ -14861,7 +18831,7 @@ export function DjStudioModal({
                     type="button"
                     onClick={() => void buildAndRenderSet('crate', true)}
                     disabled={isRenderingSet}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
                   >
                     <Zap className="w-3.5 h-3.5" />
                     <span>Auto-Mix Full Crate</span>
@@ -14876,18 +18846,38 @@ export function DjStudioModal({
               </div>
             ) : (
               <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-lg overflow-hidden bg-[#090b10]">
-                {crate.map((track, idx) => {
+                {crate
+                  .map((track, idx) => ({ track, idx }))
+                  .filter(({ track }) =>
+                    crateFilterHarmonicOnly && activeHarmonicSource?.track.camelotKey
+                      ? track.id === activeHarmonicSource.track.id || crateHarmonicMatchMap.has(track.id)
+                      : true
+                  )
+                  .map(({ track, idx }) => {
                   const isA = track.id === deckATrackId;
                   const isB = track.id === deckBTrackId;
                   const crateCamelot = getCamelotEntry(track.camelotKey);
-                  const crateMatchWithA =
-                    deckATrack && !isA && track.camelotKey && deckATrack.camelotKey
-                      ? evaluateHarmonicCompatibility(deckATrack.camelotKey, track.camelotKey)
-                      : null;
+                  const crateMatch = crateHarmonicMatchMap.get(track.id) ?? null;
+                  const isHighlightedRow = Boolean(crateMatch?.isCompatible);
+                  const isHoveredFromWaveform = hoveredHarmonicTrackId === track.id;
                   return (
                     <div
                       key={track.id}
-                      className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 hover:bg-white/[0.03]"
+                      style={
+                        isHighlightedRow && crateMatch
+                          ? {
+                              backgroundColor: isHoveredFromWaveform
+                                ? `${crateMatch.accentHex}22`
+                                : `${crateMatch.accentHex}12`,
+                              boxShadow: isHoveredFromWaveform
+                                ? `inset 0 0 0 1px ${crateMatch.accentHex}99`
+                                : `inset 0 0 0 1px ${crateMatch.accentHex}38`,
+                            }
+                          : undefined
+                      }
+                      className={`px-3 py-2 flex flex-wrap items-center justify-between gap-2 transition-colors ${
+                        isHighlightedRow ? '' : 'hover:bg-white/[0.03]'
+                      }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         <span className="text-[10px] font-mono text-slate-500 w-4">
@@ -14899,8 +18889,22 @@ export function DjStudioModal({
                           <Music className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                         )}
                         <div className="min-w-0">
-                          <div className="text-xs font-medium text-slate-100 truncate">
-                            {track.title}
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-medium text-slate-100 truncate">
+                              {track.title}
+                            </span>
+                            {isHighlightedRow && crateMatch && activeHarmonicSource && (
+                              <span
+                                style={{
+                                  color: crateMatch.accentHex,
+                                  borderColor: `${crateMatch.accentHex}55`,
+                                  backgroundColor: `${crateMatch.accentHex}16`,
+                                }}
+                                className="px-1.5 py-0.5 rounded border text-[9px] font-semibold font-mono whitespace-nowrap"
+                              >
+                                Harmonic · {crateMatch.label} w/ {activeHarmonicSource.deck}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
                             {track.artist} · {getEffectiveBpm(track)} BPM
@@ -14912,15 +18916,7 @@ export function DjStudioModal({
                                 {' '}· {track.camelotKey ?? '--'} ({track.musicalKey ?? ''})
                               </span>
                             )}
-                            {crateMatchWithA?.isCompatible && (
-                              <span
-                                style={{ color: crateMatchWithA.accentHex }}
-                                className="font-semibold"
-                              >
-                                {' '}· Harmonic w/ A ({crateMatchWithA.label})
-                              </span>
-                            )}{' '}
-                            · {formatDjClock(track.duration)} · {track.beatTimes.length} beats · {track.lyrics.length} lyrics
+                            {' '}· {formatDjClock(track.duration)} · {track.beatTimes.length} beats · {track.lyrics.length} lyrics
                           </div>
                         </div>
                       </div>
