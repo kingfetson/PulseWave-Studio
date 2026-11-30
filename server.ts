@@ -6,11 +6,11 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
-  DownloadMediaFormat,
+  type DownloadMediaFormat,
   fetchSafeAlbumArtwork,
   inspectMediaLink,
   MediaLinkError,
-  MediaQualityTier,
+  type MediaQualityTier,
   prepareMediaDownloadFile,
   proxyMediaPreviewStream,
 } from './server/mediaDownloader.ts';
@@ -669,7 +669,7 @@ async function startServer(): Promise<void> {
   });
 
   if (isProduction) {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const distDir = path.resolve(import.meta.dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

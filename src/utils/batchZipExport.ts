@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
 import { BatchExportJob } from '../types/studio';
-import { sanitizeFileName } from './mp4Exporter';
+import { sanitizeFileName } from './fileName';
 
 export interface BatchZipProgress {
   percentage: number;

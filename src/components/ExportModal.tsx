@@ -9,6 +9,7 @@ import {
   Bookmark,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -33,7 +34,9 @@ import {
   AudioBitrateKbps,
   BatchCompletionSummary,
   BatchExportJob,
+  buildExportPreviewFingerprint,
   EXPORT_BITRATE_PRESETS,
+  ExportPreviewState,
   ExportProfile,
   ExportProgressState,
   ExportResolution,
@@ -41,6 +44,7 @@ import {
   LyricsOnlyLayout,
   LyricStyle,
   resolveExportDimensions,
+  resolveExportPreviewDimensions,
   SavedPreset,
   StudioSettings,
   VisualizerMode,
@@ -55,23 +59,32 @@ import {
   formatExportProfileMeta,
 } from '../utils/exportProfiles';
 import { formatShortTime, parseTimeInput } from '../utils/lrcParser';
-import { sanitizeFileName } from '../utils/mp4Exporter';
+import { sanitizeFileName } from '../utils/fileName';
 import {
   BrowserExportCapabilities,
   probeBrowserExportCapabilities,
 } from '../utils/videoMimeSupport';
+import {
+  BatchEtaSnapshot,
+  computeBatchEtaSnapshot,
+  formatEtaDuration,
+  JobEtaEstimate,
+} from '../utils/batchEta';
+import { BatchEtaTooltip } from './BatchEtaTooltip';
 import { BatchSummaryCard } from './BatchSummaryCard';
 
-export type ExportModalView = 'single' | 'batch';
+export type ExportModalView = 'single' | 'preview' | 'batch';
 
 interface ExportModalProps {
   isOpen: boolean;
   view: ExportModalView;
   onViewChange: (view: ExportModalView) => void;
   state: ExportProgressState;
+  previewState: ExportPreviewState;
   onCancel: () => void;
   onClose: () => void;
   duration: number;
+  currentPlayheadTime?: number;
   currentTrimStart: number;
   currentTrimEnd: number;
   currentSettings: StudioSettings;
@@ -116,6 +129,8 @@ interface ExportModalProps {
   onStartBatchExport: () => void;
   onDownloadAllBatch: () => void;
   onStartSingleExport: () => void;
+  onStartPreviewRender: (previewStartSec: number) => void;
+  onCancelPreviewRender: () => void;
   onShareSingle: () => void;
   onShareBatchJob: (job: BatchExportJob) => void;
   lyricsCount?: number;
@@ -254,6 +269,8 @@ interface BatchJobRowProps {
   isBatchRunning: boolean;
   savedPresets: SavedPreset[];
   exportProfiles: ExportProfile[];
+  batchEta: BatchEtaSnapshot;
+  jobEta?: JobEtaEstimate;
   onUpdate: (
     patch: Partial<
       Pick<BatchExportJob, 'label' | 'trimStart' | 'trimEnd' | 'settings' | 'status'>
@@ -275,6 +292,8 @@ function BatchJobRow({
   isBatchRunning,
   savedPresets,
   exportProfiles,
+  batchEta,
+  jobEta,
   onUpdate,
   onMove,
   onDuplicate,
@@ -342,27 +361,29 @@ function BatchJobRow({
       {/* Top Row: Status + Editable Label + Actions */}
       <div className="flex items-center justify-between gap-2.5">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <div
-            className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 text-[11px] font-mono tabular-nums ${
-              job.status === 'rendering'
-                ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
-                : job.status === 'completed'
-                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                : job.status === 'error'
-                ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
-                : 'bg-[#121620] border-white/[0.08] text-slate-400'
-            }`}
-          >
-            {job.status === 'rendering' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : job.status === 'completed' ? (
-              <CheckCircle2 className="w-3.5 h-3.5" />
-            ) : job.status === 'error' ? (
-              <AlertTriangle className="w-3.5 h-3.5" />
-            ) : (
-              index + 1
-            )}
-          </div>
+          <BatchEtaTooltip mode="job" batchEta={batchEta} jobEstimate={jobEta}>
+            <div
+              className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 text-[11px] font-mono tabular-nums cursor-help ${
+                job.status === 'rendering'
+                  ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
+                  : job.status === 'completed'
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : job.status === 'error'
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                  : 'bg-[#121620] border-white/[0.08] text-slate-400'
+              }`}
+            >
+              {job.status === 'rendering' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : job.status === 'completed' ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : job.status === 'error' ? (
+                <AlertTriangle className="w-3.5 h-3.5" />
+              ) : (
+                index + 1
+              )}
+            </div>
+          </BatchEtaTooltip>
 
           <div className="min-w-0 flex-1 flex items-center gap-2">
             <input
@@ -932,13 +953,22 @@ function BatchJobRow({
             </p>
           ) : (
             <>
-              <div className="flex items-center justify-between text-[11px] mb-1">
+              <div className="flex items-center justify-between text-[11px] mb-1 gap-2">
                 <span className="text-slate-300 truncate pr-2">{job.message}</span>
-                <span className="font-mono tabular-nums text-cyan-300 shrink-0">
-                  {job.percentage}%
-                  {job.totalFrames > 0 && ` · ${job.currentFrame}/${job.totalFrames}f`}
-                  {job.elapsedMs !== undefined && ` · ${(job.elapsedMs / 1000).toFixed(1)}s`}
-                </span>
+                <BatchEtaTooltip mode="job" batchEta={batchEta} jobEstimate={jobEta}>
+                  <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-cyan-300 shrink-0 cursor-help">
+                    <Clock className="w-3 h-3 text-cyan-400/80 shrink-0" />
+                    <span>
+                      {job.percentage}%
+                      {job.totalFrames > 0 && ` · ${job.currentFrame}/${job.totalFrames}f`}
+                      {job.elapsedMs !== undefined && ` · ${(job.elapsedMs / 1000).toFixed(1)}s`}
+                      {job.status === 'rendering' &&
+                        jobEta?.estimatedRemainingMs !== null &&
+                        jobEta?.estimatedRemainingMs !== undefined &&
+                        ` · ~${formatEtaDuration(jobEta.estimatedRemainingMs)} left`}
+                    </span>
+                  </span>
+                </BatchEtaTooltip>
               </div>
               <div className="h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden">
                 <div
@@ -965,9 +995,11 @@ export function ExportModal({
   view,
   onViewChange,
   state,
+  previewState,
   onCancel,
   onClose,
   duration,
+  currentPlayheadTime = 0,
   currentTrimStart,
   currentTrimEnd,
   currentSettings,
@@ -997,6 +1029,8 @@ export function ExportModal({
   onStartBatchExport,
   onDownloadAllBatch,
   onStartSingleExport,
+  onStartPreviewRender,
+  onCancelPreviewRender,
   onShareSingle,
   onShareBatchJob,
   lyricsCount = 0,
@@ -1014,6 +1048,7 @@ export function ExportModal({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [previewWindowStart, setPreviewWindowStart] = useState(currentTrimStart);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1025,6 +1060,17 @@ export function ExportModal({
       cancelled = true;
     };
   }, [isOpen]);
+
+  useEffect(() => {
+    const clipLen = Math.max(0.5, currentTrimEnd - currentTrimStart);
+    const span = Math.min(5, clipLen);
+    const maxStart = Math.max(currentTrimStart, Number((currentTrimEnd - span).toFixed(2)));
+    setPreviewWindowStart((prev) => {
+      if (!Number.isFinite(prev) || prev < currentTrimStart) return currentTrimStart;
+      if (prev > maxStart) return maxStart;
+      return prev;
+    });
+  }, [currentTrimStart, currentTrimEnd]);
 
   useEffect(() => {
     if (!profileNotice) return;
@@ -1051,13 +1097,44 @@ export function ExportModal({
     state.status === 'preparing' ||
     state.status === 'rendering' ||
     state.status === 'muxing';
-  const isAnyRunning = isSingleRunning || isBatchRunning || isExportingZip;
+  const isPreviewRunning =
+    previewState.status === 'preparing' ||
+    previewState.status === 'rendering' ||
+    previewState.status === 'muxing';
+  const isAnyRunning =
+    isSingleRunning || isPreviewRunning || isBatchRunning || isExportingZip;
   const matchedActiveProfile = findMatchingExportProfile(currentSettings, exportProfiles);
   const resolvedSingleDims = resolveExportDimensions(
     currentSettings.aspectRatio,
     currentSettings.exportResolution
   );
+  const previewDims = resolveExportPreviewDimensions(currentSettings.aspectRatio);
+  const previewFps = Math.min(24, currentSettings.exportFps);
   const clipDurationSec = Math.max(0, currentTrimEnd - currentTrimStart);
+  const previewSpanSec = Math.min(5, Math.max(0.5, clipDurationSec));
+  const maxPreviewWindowStart = Math.max(
+    currentTrimStart,
+    Number((currentTrimEnd - previewSpanSec).toFixed(2))
+  );
+  const clampedPreviewStart = Number(
+    Math.max(currentTrimStart, Math.min(previewWindowStart, maxPreviewWindowStart)).toFixed(2)
+  );
+  const clampedPreviewEnd = Number(
+    Math.min(currentTrimEnd, clampedPreviewStart + previewSpanSec).toFixed(2)
+  );
+  const currentPreviewFingerprint = buildExportPreviewFingerprint(
+    currentSettings,
+    clampedPreviewStart,
+    clampedPreviewEnd,
+    lyricsCount
+  );
+  const isPreviewStale =
+    previewState.status === 'completed' &&
+    Boolean(previewState.settingsFingerprint) &&
+    previewState.settingsFingerprint !== currentPreviewFingerprint;
+  const hasPlayheadInsideTrim =
+    currentPlayheadTime >= currentTrimStart &&
+    currentPlayheadTime <= currentTrimEnd;
   const estimatedSizeMb = estimateMp4SizeMb(
     clipDurationSec,
     currentSettings.videoBitrateMbps,
@@ -1083,6 +1160,7 @@ export function ExportModal({
         )
       : 0;
   const activeBatchIndex = batchJobs.findIndex((j) => j.status === 'rendering');
+  const batchEta = computeBatchEtaSnapshot(batchJobs);
 
   const handleAddCurrentSetup = () => {
     const startLabel = formatShortTime(currentTrimStart);
@@ -1244,7 +1322,7 @@ export function ExportModal({
     >
       <div
         className={`w-full rounded-xl bg-[#121620] border border-white/[0.1] shadow-2xl flex flex-col max-h-[90vh] transition-[max-width] duration-150 ${
-          view === 'batch' ? 'max-w-4xl' : 'max-w-xl'
+          view === 'batch' ? 'max-w-4xl' : view === 'preview' ? 'max-w-3xl' : 'max-w-xl'
         }`}
       >
         {/* Header */}
@@ -1252,15 +1330,25 @@ export function ExportModal({
           <div className="flex items-center gap-3 min-w-0">
             <div
               className={`w-9 h-9 rounded-lg flex items-center justify-center border shrink-0 ${
-                view === 'single' && state.status === 'error'
+                (view === 'single' && state.status === 'error') ||
+                (view === 'preview' && previewState.status === 'error')
                   ? 'bg-rose-500/10 border-rose-500/30 text-rose-400'
-                  : view === 'single' && state.status === 'completed'
+                  : (view === 'single' && state.status === 'completed') ||
+                    (view === 'preview' && previewState.status === 'completed')
                   ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
                   : 'bg-cyan-500/10 border-cyan-400/30 text-cyan-400'
               }`}
             >
               {view === 'batch' ? (
                 <Layers className="w-4 h-4" />
+              ) : view === 'preview' ? (
+                previewState.status === 'error' ? (
+                  <AlertTriangle className="w-4 h-4" />
+                ) : previewState.status === 'completed' ? (
+                  <CheckCircle2 className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )
               ) : state.status === 'error' ? (
                 <AlertTriangle className="w-4 h-4" />
               ) : state.status === 'completed' ? (
@@ -1273,6 +1361,16 @@ export function ExportModal({
               <h3 id="export-modal-title" className="text-sm font-semibold text-slate-100">
                 {view === 'batch'
                   ? 'Batch Export Queue'
+                  : view === 'preview'
+                  ? isPreviewRunning
+                    ? 'Rendering 5s Export Preview'
+                    : previewState.status === 'completed'
+                    ? '5s Export Preview Ready'
+                    : previewState.status === 'error'
+                    ? 'Export Preview Failed'
+                    : previewState.status === 'cancelled'
+                    ? 'Export Preview Cancelled'
+                    : 'Export Preview'
                   : state.status === 'completed'
                   ? `${
                       state.downloadFileName?.toLowerCase().endsWith('.webm')
@@ -1292,6 +1390,12 @@ export function ExportModal({
                   ? `${batchJobs.length} ${
                       batchJobs.length === 1 ? 'item' : 'items'
                     } queued · Sequential ${activeFormatSummary}`
+                  : view === 'preview'
+                  ? `${previewDims.width}×${previewDims.height} · ${previewFps}fps · ${previewSpanSec.toFixed(
+                      1
+                    )}s low-resolution check before ${resolvedSingleDims.width}×${
+                      resolvedSingleDims.height
+                    } render`
                   : state.status === 'completed'
                   ? state.downloadFileName
                   : `${
@@ -1310,7 +1414,7 @@ export function ExportModal({
                 <button
                   type="button"
                   onClick={() => onViewChange('single')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     view === 'single'
                       ? 'bg-white/[0.1] text-slate-100'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1320,8 +1424,20 @@ export function ExportModal({
                 </button>
                 <button
                   type="button"
+                  onClick={() => onViewChange('preview')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                    view === 'preview'
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Eye className="w-3 h-3" />
+                  <span>Export Preview</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => onViewChange('batch')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1 ${
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
                     view === 'batch'
                       ? 'bg-cyan-500/20 text-cyan-300'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1831,14 +1947,27 @@ export function ExportModal({
               ) : (
                 <>
                   {state.status === 'idle' && (
-                    <button
-                      type="button"
-                      onClick={onStartSingleExport}
-                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Render {activeContainerLabel}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onViewChange('preview');
+                          onStartPreviewRender(clampedPreviewStart);
+                        }}
+                        className="px-3.5 py-2 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.11] text-cyan-200 border border-cyan-400/30 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Export Preview (5s)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onStartSingleExport}
+                        className="px-4 py-2 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Render {activeContainerLabel}</span>
+                      </button>
+                    </>
                   )}
                   {state.status === 'completed' &&
                     state.downloadUrl &&
@@ -1874,6 +2003,389 @@ export function ExportModal({
                   >
                     Close
                   </button>
+                </>
+              )}
+            </div>
+          </div>
+        ) : view === 'preview' ? (
+          <div className="flex flex-col min-h-0 flex-1">
+            <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-5 space-y-4">
+              {/* Sample Window Controls */}
+              <div className="p-3 rounded-lg bg-[#090b10] border border-white/[0.08] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-slate-300">
+                    <span className="font-medium text-slate-200">5s Preview Sample</span>
+                    <span aria-hidden="true" className="text-slate-600">
+                      ·
+                    </span>
+                    <span className="font-mono tabular-nums text-cyan-400">
+                      {formatShortTime(clampedPreviewStart)} → {formatShortTime(clampedPreviewEnd)}
+                    </span>
+                    <span aria-hidden="true" className="text-slate-600">
+                      ·
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-400">
+                      {(clampedPreviewEnd - clampedPreviewStart).toFixed(1)}s of{' '}
+                      {clipDurationSec.toFixed(1)}s clip
+                    </span>
+                  </div>
+
+                  {clipDurationSec > 5.2 && !isPreviewRunning && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewWindowStart(currentTrimStart)}
+                        className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10.5px] text-slate-300 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Start
+                      </button>
+                      {hasPlayheadInsideTrim && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewWindowStart(
+                              Math.min(currentPlayheadTime, maxPreviewWindowStart)
+                            )
+                          }
+                          className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10.5px] text-cyan-300 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          Playhead
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewWindowStart(
+                            Number(
+                              Math.min(
+                                maxPreviewWindowStart,
+                                currentTrimStart + Math.max(0, (clipDurationSec - previewSpanSec) / 2)
+                              ).toFixed(2)
+                            )
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10.5px] text-slate-300 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Middle
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewWindowStart(maxPreviewWindowStart)}
+                        className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10.5px] text-slate-300 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        End
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {clipDurationSec > 5.2 && (
+                  <input
+                    type="range"
+                    min={currentTrimStart}
+                    max={maxPreviewWindowStart}
+                    step={0.1}
+                    disabled={isPreviewRunning}
+                    aria-label="5-second preview window start time"
+                    value={clampedPreviewStart}
+                    onChange={(e) => setPreviewWindowStart(parseFloat(e.target.value))}
+                    className="studio-range w-full disabled:opacity-50"
+                  />
+                )}
+              </div>
+
+              {/* Stale Settings Banner */}
+              {isPreviewStale && !isPreviewRunning && (
+                <div
+                  role="status"
+                  className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-xs text-amber-200 flex items-center justify-between gap-3"
+                >
+                  <span>
+                    Visual settings or sample window changed since this preview was rendered.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onStartPreviewRender(clampedPreviewStart)}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-amber-400 hover:bg-amber-300 text-[#090b10] transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Re-render 5s Preview</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Preview Stage */}
+              <div className="rounded-lg bg-[#090b10] border border-white/[0.08] p-4 flex flex-col items-center justify-center">
+                <div
+                  className={`w-full flex items-center justify-center rounded-md overflow-hidden bg-black border border-white/[0.08] ${
+                    currentSettings.aspectRatio === '9:16'
+                      ? 'max-w-[200px] aspect-[9/16]'
+                      : currentSettings.aspectRatio === '1:1'
+                      ? 'max-w-[300px] aspect-square'
+                      : 'max-w-[540px] aspect-video'
+                  }`}
+                >
+                  {isPreviewRunning ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center space-y-3">
+                      <Loader2 className="w-6 h-6 text-cyan-400 animate-spin" />
+                      <div className="w-full max-w-xs space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-300 truncate pr-2">
+                            {previewState.message || 'Rendering low-res preview...'}
+                          </span>
+                          <span className="font-mono tabular-nums text-cyan-400 font-semibold shrink-0">
+                            {previewState.percentage}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
+                          <div
+                            className="h-full bg-cyan-400 transition-[width] duration-150"
+                            style={{ width: `${previewState.percentage}%` }}
+                          />
+                        </div>
+                        <div className="text-[10.5px] font-mono tabular-nums text-slate-500">
+                          Frame {previewState.currentFrame} / {previewState.totalFrames} ·{' '}
+                          {previewDims.width}×{previewDims.height} @ {previewFps}fps
+                        </div>
+                      </div>
+                    </div>
+                  ) : previewState.status === 'completed' && previewState.downloadUrl ? (
+                    <video
+                      key={previewState.downloadUrl}
+                      src={previewState.downloadUrl}
+                      controls
+                      autoPlay
+                      loop
+                      playsInline
+                      className="w-full h-full object-contain bg-black"
+                    />
+                  ) : previewState.status === 'error' ? (
+                    <div className="p-5 text-center space-y-2.5 max-w-sm">
+                      <AlertTriangle className="w-6 h-6 text-rose-400 mx-auto" />
+                      <p className="text-xs text-rose-200 leading-relaxed">
+                        {previewState.error || 'Unable to render low-resolution export preview.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => onStartPreviewRender(clampedPreviewStart)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Retry 5s Preview</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="p-5 text-center space-y-3 max-w-sm">
+                      <Eye className="w-7 h-7 text-cyan-400/80 mx-auto" />
+                      <div className="space-y-1">
+                        <p className="text-xs font-semibold text-slate-100">
+                          {previewState.status === 'cancelled'
+                            ? 'Preview Cancelled'
+                            : 'Ready to Render 5s Low-Res Preview'}
+                        </p>
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          Renders {previewDims.width}×{previewDims.height} at {previewFps}fps using the exact offline pipeline so you can verify framing, lyrics, beat sync, and fades before running the full {resolvedSingleDims.width}×{resolvedSingleDims.height} export.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onStartPreviewRender(clampedPreviewStart)}
+                        className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Render 5s Preview</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Unboxed Verification Readout */}
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[11px] font-mono tabular-nums text-slate-400">
+                  {previewState.status === 'completed' ? (
+                    <>
+                      <span className="text-slate-200">
+                        {previewState.previewWidth ?? previewDims.width}×
+                        {previewState.previewHeight ?? previewDims.height}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{previewState.previewFps ?? previewFps}fps</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {(
+                          (previewState.previewEndSec ?? clampedPreviewEnd) -
+                          (previewState.previewStartSec ?? clampedPreviewStart)
+                        ).toFixed(1)}
+                        s preview
+                      </span>
+                      {previewState.fileSizeBytes !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {(previewState.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB
+                          </span>
+                        </>
+                      )}
+                      {previewState.elapsedMs !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-cyan-300">
+                            Rendered in {(previewState.elapsedMs / 1000).toFixed(1)}s
+                          </span>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span>
+                        Preview: {previewDims.width}×{previewDims.height} @ {previewFps}fps
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Full Target: {resolvedSingleDims.width}×{resolvedSingleDims.height} @{' '}
+                        {currentSettings.exportFps}fps ({currentSettings.videoBitrateMbps} Mbps)
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Quick Visual Adjustment Checks */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="space-y-1">
+                  <span className="text-[10.5px] text-slate-400">Aspect Ratio</span>
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#090b10] border border-white/[0.08]">
+                    {(['16:9', '9:16', '1:1'] as AspectRatioKey[]).map((ratio) => (
+                      <button
+                        key={ratio}
+                        type="button"
+                        disabled={isPreviewRunning}
+                        onClick={() => onUpdateSettings({ aspectRatio: ratio })}
+                        className={`py-1 rounded text-[10.5px] font-mono tabular-nums transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                          currentSettings.aspectRatio === ratio
+                            ? 'bg-cyan-400 text-[#090b10] font-semibold'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {ratio}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[10.5px] text-slate-400">0.15s Boundary Fade</span>
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#090b10] border border-white/[0.08]">
+                    {(['linear', 'logarithmic', 'exponential'] as FadeType[]).map((ft) => (
+                      <button
+                        key={ft}
+                        type="button"
+                        disabled={isPreviewRunning}
+                        onClick={() => onUpdateSettings({ fadeType: ft })}
+                        className={`py-1 rounded text-[10.5px] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                          currentSettings.fadeType === ft
+                            ? 'bg-cyan-400 text-[#090b10] font-semibold'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {ft === 'logarithmic' ? 'Log' : ft === 'exponential' ? 'Exp' : 'Lin'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[10.5px] text-slate-400">Social Safe Zone</span>
+                  <button
+                    type="button"
+                    disabled={isPreviewRunning}
+                    onClick={() =>
+                      onUpdateSettings({ showSafeZone: !currentSettings.showSafeZone })
+                    }
+                    className={`w-full py-1.5 px-2.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                      currentSettings.showSafeZone
+                        ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                        : 'bg-[#090b10] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {currentSettings.showSafeZone ? 'Guides Shown' : 'Guides Hidden'}
+                  </button>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[10.5px] text-slate-400">Title &amp; Artist Overlay</span>
+                  <button
+                    type="button"
+                    disabled={isPreviewRunning}
+                    onClick={() =>
+                      onUpdateSettings({
+                        showTrackOverlay: !currentSettings.showTrackOverlay,
+                      })
+                    }
+                    className={`w-full py-1.5 px-2.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                      currentSettings.showTrackOverlay
+                        ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                        : 'bg-[#090b10] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {currentSettings.showTrackOverlay ? 'Overlay Shown' : 'Overlay Hidden'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Preview Footer */}
+            <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#0d1118] shrink-0 flex flex-wrap items-center justify-between gap-2.5">
+              {isPreviewRunning ? (
+                <div className="w-full flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={onCancelPreviewRender}
+                    className="px-4 py-2 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.1] text-slate-200 border border-white/[0.08] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Cancel Preview
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onViewChange('single')}
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 border border-white/[0.08] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Back to Settings
+                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onStartPreviewRender(clampedPreviewStart)}
+                      className="px-3.5 py-2 rounded-lg text-xs font-medium bg-white/[0.07] hover:bg-white/[0.12] text-cyan-200 border border-cyan-400/35 transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>
+                        {previewState.status === 'completed'
+                          ? 'Re-render 5s Preview'
+                          : 'Render 5s Preview'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onStartSingleExport}
+                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Render Full {activeContainerLabel}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="px-3.5 py-2 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.1] text-slate-200 border border-white/[0.08] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Close
+                    </button>
+                  </div>
                 </>
               )}
             </div>
@@ -2028,6 +2540,8 @@ export function ExportModal({
                     isBatchRunning={isBatchRunning}
                     savedPresets={savedPresets}
                     exportProfiles={exportProfiles}
+                    batchEta={batchEta}
+                    jobEta={batchEta.jobsById[job.id]}
                     onUpdate={(patch) => onUpdateBatchJob(job.id, patch)}
                     onMove={(dir) => onMoveBatchJob(job.id, dir)}
                     onDuplicate={() => onDuplicateBatchJob(job.id)}
@@ -2043,15 +2557,27 @@ export function ExportModal({
             <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#0d1118] shrink-0 space-y-3">
               {isBatchRunning && (
                 <div>
-                  <div className="flex items-center justify-between text-[11px] mb-1.5">
-                    <span className="text-slate-300 font-medium">
-                      {activeBatchIndex >= 0
-                        ? `Rendering item ${activeBatchIndex + 1} of ${batchJobs.length}`
-                        : 'Preparing batch pipeline...'}
-                    </span>
-                    <span className="font-mono tabular-nums text-cyan-400 font-semibold">
-                      {batchTotalPct}% overall
-                    </span>
+                  <div className="flex items-center justify-between text-[11px] mb-1.5 gap-2">
+                    <BatchEtaTooltip mode="batch" batchEta={batchEta}>
+                      <span className="inline-flex items-center gap-1.5 text-slate-300 font-medium cursor-help border-b border-dotted border-white/25 pb-0.5">
+                        <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                        <span>
+                          {activeBatchIndex >= 0
+                            ? `Rendering item ${activeBatchIndex + 1} of ${batchJobs.length}`
+                            : 'Preparing batch pipeline...'}
+                        </span>
+                      </span>
+                    </BatchEtaTooltip>
+                    <BatchEtaTooltip mode="batch" batchEta={batchEta}>
+                      <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-cyan-400 font-semibold cursor-help">
+                        <span>{batchTotalPct}% overall</span>
+                        {batchEta.totalRemainingMs !== null && batchEta.totalRemainingMs > 0 && (
+                          <span className="text-slate-300 font-normal">
+                            · ~{formatEtaDuration(batchEta.totalRemainingMs)} left
+                          </span>
+                        )}
+                      </span>
+                    </BatchEtaTooltip>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden">
                     <div

@@ -113,6 +113,16 @@ export const MIDI_MAPPABLE_PARAMS: MidiParameterSpec[] = [
     formatValue: (v) => `${v.toFixed(2)}×`,
   },
   {
+    key: 'beatFlashOpacity',
+    label: 'Background Flash Opacity',
+    category: 'Audio & Visuals',
+    min: 0,
+    max: 1,
+    step: 0.05,
+    defaultValue: 0.55,
+    formatValue: (v) => (v <= 0.005 ? 'Off' : `${Math.round(v * 100)}%`),
+  },
+  {
     key: 'lyricPosition',
     label: 'Lyric Vertical Position',
     category: 'Lyrics & Overlay',

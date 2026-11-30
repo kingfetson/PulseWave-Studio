@@ -1173,22 +1173,25 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
   const { bass, mid, treble } = computeBands(frequencyData, settings.sensitivity);
   const beatBoost = settings.beatDetection ? beatBurst : 0;
 
-  if (settings.beatDetection && settings.beatColorMappingEnabled) {
-    const beatEnergy = Math.max(beatTriggered ? 1 : 0, Math.min(1, beatBurst));
-    const mapped = resolveBeatMappedColors({
-      lowColor: settings.beatColorLow ?? '#f43f5e',
-      midColor: settings.beatColorMid ?? '#a855f7',
-      highColor: settings.beatColorHigh ?? '#22d3ee',
-      bass,
-      mid,
-      treble,
-      beatEnergy,
-      hueShiftDeg: resolvedColors?.hueShiftDeg ?? (rawSettings.globalHueRotation ?? 0),
-    });
+  const beatMappedColors =
+    settings.beatColorMappingEnabled && (settings.beatDetection || settings.beatFlash)
+      ? resolveBeatMappedColors({
+          lowColor: settings.beatColorLow ?? '#f43f5e',
+          midColor: settings.beatColorMid ?? '#a855f7',
+          highColor: settings.beatColorHigh ?? '#22d3ee',
+          bass,
+          mid,
+          treble,
+          beatEnergy: Math.max(beatTriggered ? 1 : 0, Math.min(1, beatBurst)),
+          hueShiftDeg: resolvedColors?.hueShiftDeg ?? (rawSettings.globalHueRotation ?? 0),
+        })
+      : null;
+
+  if (settings.beatDetection && beatMappedColors) {
     settings = {
       ...settings,
-      primaryColor: mapped.primaryColor,
-      secondaryColor: mapped.secondaryColor,
+      primaryColor: beatMappedColors.primaryColor,
+      secondaryColor: beatMappedColors.secondaryColor,
     };
   }
 
@@ -1430,16 +1433,19 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
     }
   }
 
-  // 1a-2. Beat Flash: briefly invert background and flash toward primary/secondary colors on beat trigger
-  if (settings.beatFlash) {
+  // 1a-2. Background Flash: beat-triggered background flash using current beat color settings and controllable opacity
+  const flashOpacity = Math.max(0, Math.min(1, settings.beatFlashOpacity ?? 0.55));
+  if (settings.beatFlash && flashOpacity > 0.005) {
     const flashImpulse = Math.max(beatTriggered ? 1 : 0, Math.min(1, beatBurst));
     if (flashImpulse > 0.015) {
+      const basePrimaryFlash = beatMappedColors?.primaryColor ?? settings.primaryColor;
+      const baseSecondaryFlash = beatMappedColors?.secondaryColor ?? settings.secondaryColor;
       const swapColors = (beatShockwaves?.length ?? 0) % 2 === 1;
-      const flashStart = swapColors ? settings.secondaryColor : settings.primaryColor;
-      const flashEnd = swapColors ? settings.primaryColor : settings.secondaryColor;
+      const flashStart = swapColors ? baseSecondaryFlash : basePrimaryFlash;
+      const flashEnd = swapColors ? basePrimaryFlash : baseSecondaryFlash;
 
-      // Brief contrast inversion pulse on sharp beat onset
-      const invertAlpha = Math.pow(flashImpulse, 2.1) * 0.44;
+      // Brief contrast inversion pulse on sharp beat onset, scaled by user flash opacity
+      const invertAlpha = Math.min(0.6, Math.pow(flashImpulse, 2.1) * 0.36 * flashOpacity);
       if (invertAlpha > 0.01) {
         ctx.save();
         ctx.globalCompositeOperation = 'difference';
@@ -1448,8 +1454,8 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
         ctx.restore();
       }
 
-      // Primary / secondary color background flash wash
-      const washAlpha = Math.pow(flashImpulse, 1.3) * 0.56;
+      // Beat color background flash wash scaled by beatFlashOpacity
+      const washAlpha = Math.min(1, Math.pow(flashImpulse, 1.3) * flashOpacity);
       const flashGrad = ctx.createLinearGradient(0, 0, width, height);
       flashGrad.addColorStop(0, hexToRgba(flashStart, washAlpha));
       flashGrad.addColorStop(0.5, hexToRgba(flashEnd, washAlpha * 0.82));
@@ -1458,7 +1464,8 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
       ctx.fillStyle = flashGrad;
       ctx.fillRect(0, 0, width, height);
 
-      // Center radial impact highlight
+      // Center radial impact highlight in active beat colors
+      const bloomAlpha = Math.min(1, Math.pow(flashImpulse, 1.2) * flashOpacity * 0.65);
       const radialFlash = ctx.createRadialGradient(
         width * 0.5,
         height * 0.5,
@@ -1467,8 +1474,8 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
         height * 0.5,
         Math.hypot(width, height) * 0.6
       );
-      radialFlash.addColorStop(0, hexToRgba(flashStart, washAlpha * 0.55));
-      radialFlash.addColorStop(0.6, hexToRgba(flashEnd, washAlpha * 0.22));
+      radialFlash.addColorStop(0, hexToRgba(flashStart, bloomAlpha));
+      radialFlash.addColorStop(0.6, hexToRgba(flashEnd, bloomAlpha * 0.4));
       radialFlash.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.globalCompositeOperation = 'screen';
       ctx.fillStyle = radialFlash;

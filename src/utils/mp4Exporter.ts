@@ -1,6 +1,7 @@
 import { ArrayBufferTarget, Muxer as Mp4Muxer } from 'mp4-muxer';
 import { ArrayBufferTarget as WebmArrayBufferTarget, Muxer as WebmMuxer } from 'webm-muxer';
 import {
+  ExportOverrideOutput,
   ExportProgressState,
   LyricLine,
   MocapClipData,
@@ -18,6 +19,8 @@ import {
   preparePcmChannelsForEncoder,
   resolveSupportedAudioConfig,
 } from './audioCodecConfig';
+import { sanitizeFileName } from './fileName';
+export { sanitizeFileName };
 import {
   createInitialBeatState,
   estimateBpmFromTracker,
@@ -54,6 +57,7 @@ export interface ExportMp4Options {
   autoDownload?: boolean;
   customFileName?: string;
   mocapClip?: MocapClipData | null;
+  overrideOutput?: ExportOverrideOutput;
 }
 
 export interface ExportMp4Result {
@@ -62,15 +66,6 @@ export interface ExportMp4Result {
   fileSizeBytes: number;
   elapsedMs: number;
   totalFrames: number;
-}
-
-export function sanitizeFileName(name: string): string {
-  const cleaned = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9\-_]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return cleaned || 'pulsewave-track';
 }
 
 const yieldChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
@@ -198,6 +193,7 @@ async function exportProjectViaWorker(options: {
   bgImage: HTMLImageElement | null;
   albumImage: HTMLImageElement | null;
   mocapClip?: MocapClipData | null;
+  overrideOutput?: ExportOverrideOutput;
   signal: AbortSignal;
   onProgress: (state: ExportProgressState) => void;
 }): Promise<{
@@ -216,6 +212,7 @@ async function exportProjectViaWorker(options: {
     bgImage,
     albumImage,
     mocapClip,
+    overrideOutput,
     signal,
     onProgress,
   } = options;
@@ -345,6 +342,7 @@ async function exportProjectViaWorker(options: {
       albumBitmap,
       fonts,
       mocapClip: mocapClip ?? null,
+      overrideOutput,
     };
 
     const transferList: Transferable[] = channels.map((c) => c.buffer);
@@ -379,6 +377,7 @@ async function exportProjectOnMainThread(options: {
   albumImage: HTMLImageElement | null;
   resolveBgImageAtTime?: DynamicBgResolver;
   mocapClip?: MocapClipData | null;
+  overrideOutput?: ExportOverrideOutput;
   signal: AbortSignal;
   onProgress: (state: ExportProgressState) => void;
   startTimeMs: number;
@@ -399,22 +398,28 @@ async function exportProjectOnMainThread(options: {
     albumImage,
     resolveBgImageAtTime,
     mocapClip,
+    overrideOutput,
     signal,
     onProgress,
     startTimeMs,
   } = options;
 
-  const { width, height } = resolveExportDimensions(
-    settings.aspectRatio,
-    settings.exportResolution
-  );
-  const fps = settings.exportFps;
+  const { width, height } = overrideOutput
+    ? { width: overrideOutput.width, height: overrideOutput.height }
+    : resolveExportDimensions(
+        settings.aspectRatio,
+        settings.exportResolution
+      );
+  const fps = overrideOutput?.fps ?? settings.exportFps;
   const clipDuration = slicedBuffer.duration;
   const totalFrames = Math.max(1, Math.ceil(clipDuration * fps));
   const numberOfChannels = Math.min(2, slicedBuffer.numberOfChannels);
   const sampleRate = slicedBuffer.sampleRate;
-  const videoBitrateBps = Math.round((settings.videoBitrateMbps || 8) * 1_000_000);
-  const audioBitrateBps = (settings.audioBitrateKbps || 192) * 1000;
+  const videoBitrateBps = Math.round(
+    (overrideOutput?.videoBitrateMbps ?? settings.videoBitrateMbps ?? 8) * 1_000_000
+  );
+  const audioBitrateBps =
+    (overrideOutput?.audioBitrateKbps ?? settings.audioBitrateKbps ?? 192) * 1000;
 
   const audioSelection = await resolveSupportedAudioConfig(
     numberOfChannels,
@@ -789,6 +794,7 @@ async function exportProjectViaMediaRecorder(options: {
   albumImage: HTMLImageElement | null;
   resolveBgImageAtTime?: DynamicBgResolver;
   mocapClip?: MocapClipData | null;
+  overrideOutput?: ExportOverrideOutput;
   signal: AbortSignal;
   onProgress: (state: ExportProgressState) => void;
   startTimeMs: number;
@@ -809,6 +815,7 @@ async function exportProjectViaMediaRecorder(options: {
     albumImage,
     resolveBgImageAtTime,
     mocapClip,
+    overrideOutput,
     signal,
     onProgress,
     startTimeMs,
@@ -820,15 +827,20 @@ async function exportProjectViaMediaRecorder(options: {
     );
   }
 
-  const { width, height } = resolveExportDimensions(
-    settings.aspectRatio,
-    settings.exportResolution
-  );
-  const fps = settings.exportFps;
+  const { width, height } = overrideOutput
+    ? { width: overrideOutput.width, height: overrideOutput.height }
+    : resolveExportDimensions(
+        settings.aspectRatio,
+        settings.exportResolution
+      );
+  const fps = overrideOutput?.fps ?? settings.exportFps;
   const clipDuration = slicedBuffer.duration;
   const totalFrames = Math.max(1, Math.ceil(clipDuration * fps));
-  const videoBitrateBps = Math.round((settings.videoBitrateMbps || 8) * 1_000_000);
-  const audioBitrateBps = (settings.audioBitrateKbps || 192) * 1000;
+  const videoBitrateBps = Math.round(
+    (overrideOutput?.videoBitrateMbps ?? settings.videoBitrateMbps ?? 8) * 1_000_000
+  );
+  const audioBitrateBps =
+    (overrideOutput?.audioBitrateKbps ?? settings.audioBitrateKbps ?? 192) * 1000;
 
   const chosenMime = selectBestMediaRecorderMime();
 
@@ -1102,6 +1114,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
     albumImage,
     resolveBgImageAtTime,
     mocapClip,
+    overrideOutput,
     signal,
     onProgress,
     autoDownload = true,
@@ -1149,6 +1162,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
       albumImage,
       resolveBgImageAtTime,
       mocapClip,
+      overrideOutput,
       signal,
       onProgress,
       startTimeMs,
@@ -1171,6 +1185,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
         bgImage,
         albumImage,
         mocapClip,
+        overrideOutput,
         signal,
         onProgress,
       });
@@ -1186,6 +1201,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
           albumImage,
           resolveBgImageAtTime,
           mocapClip,
+          overrideOutput,
           signal,
           onProgress,
           startTimeMs,
@@ -1202,6 +1218,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
             albumImage,
             resolveBgImageAtTime,
             mocapClip,
+            overrideOutput,
             signal,
             onProgress,
             startTimeMs,
@@ -1218,6 +1235,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
               albumImage,
               resolveBgImageAtTime,
               mocapClip,
+              overrideOutput,
               signal,
               onProgress,
               startTimeMs,
@@ -1242,6 +1260,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
         albumImage,
         resolveBgImageAtTime,
         mocapClip,
+        overrideOutput,
         signal,
         onProgress,
         startTimeMs,
@@ -1258,6 +1277,7 @@ export async function exportProjectToMp4(options: ExportMp4Options): Promise<Exp
           albumImage,
           resolveBgImageAtTime,
           mocapClip,
+          overrideOutput,
           signal,
           onProgress,
           startTimeMs,

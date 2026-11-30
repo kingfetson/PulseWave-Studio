@@ -9,6 +9,7 @@ export type MidiMappableParamKey =
   | 'smoothing'
   | 'barCount'
   | 'beatSensitivity'
+  | 'beatFlashOpacity'
   | 'lyricPosition'
   | 'bgBlur'
   | 'bgDim'

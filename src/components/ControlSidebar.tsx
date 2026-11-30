@@ -107,6 +107,7 @@ import {
 } from '../utils/lyricBeatAutoSync';
 import { downloadPresetJson, formatPresetSummary } from '../utils/presetStorage';
 import { resolveAutoCycledColors } from '../utils/colorHarmony';
+import type { ActiveCoverArtPalette } from '../utils/coverColorExtractor';
 import { ColorHarmonyPanel } from './ColorHarmonyPanel';
 import { ParticleSystemPanel } from './ParticleSystemPanel';
 import { PresetThumbnail } from './PresetThumbnail';
@@ -133,6 +134,9 @@ interface ControlSidebarProps {
   onAlbumImageSelect: (file: File | null) => void;
   albumImageName: string | null;
   hasAlbumImage?: boolean;
+  coverArtPalette?: ActiveCoverArtPalette | null;
+  onToggleSyncColorsToCoverArt?: (enabled: boolean) => void;
+  onSyncColorsFromCoverNow?: () => void;
   onCopyBgToAlbum?: () => void;
   onCopyAlbumToBg?: () => void;
   onDownloadCoverThumbnail?: (mode: 'clean-cover' | 'full-stage') => Promise<string>;
@@ -884,6 +888,9 @@ export function ControlSidebar({
   onAlbumImageSelect,
   albumImageName,
   hasAlbumImage,
+  coverArtPalette = null,
+  onToggleSyncColorsToCoverArt,
+  onSyncColorsFromCoverNow,
   onCopyBgToAlbum,
   onCopyAlbumToBg,
   onDownloadCoverThumbnail,
@@ -2231,6 +2238,51 @@ export function ControlSidebar({
               <p className="text-[11px] text-slate-500">
                 Displayed inside Circular Ring, Hybrid Particle &amp; Harmonic Orbital visualizers.
               </p>
+
+              <div className="rounded-lg bg-[#090b10]/70 border border-white/[0.07] p-2.5 flex items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    {coverArtPalette && (
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm border border-white/25 shrink-0"
+                        style={{ backgroundColor: coverArtPalette.dominantColor }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="text-[11px] font-medium text-slate-200 truncate">
+                      Sync Colors to Cover Art
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-500 truncate mt-0.5">
+                    {coverArtPalette
+                      ? `Dominant ${coverArtPalette.dominantColor.toUpperCase()} · ${coverArtPalette.source === 'album' ? 'Album Art' : 'Backdrop'}`
+                      : 'Auto-match primary color from uploaded cover art'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Sync Colors to Cover Art"
+                  aria-checked={Boolean(settings.syncColorsToCoverArt)}
+                  onClick={() => {
+                    const next = !settings.syncColorsToCoverArt;
+                    if (onToggleSyncColorsToCoverArt) {
+                      onToggleSyncColorsToCoverArt(next);
+                    } else {
+                      onUpdateSettings({ syncColorsToCoverArt: next });
+                    }
+                  }}
+                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer ${
+                    settings.syncColorsToCoverArt ? 'bg-cyan-500' : 'bg-white/15'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform mt-0.5 ${
+                      settings.syncColorsToCoverArt ? 'translate-x-4.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
             </section>
           </>
         )}
@@ -3447,34 +3499,118 @@ export function ControlSidebar({
                 </button>
               </div>
 
-              {/* Beat Flash Toggle */}
-              <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-slate-200">Beat Flash</div>
-                  <p className="text-[10.5px] text-slate-400 leading-snug">
-                    Briefly invert and flash the background with primary/secondary colors on each beat trigger.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Beat Flash"
-                  aria-checked={Boolean(settings.beatFlash)}
-                  onClick={() =>
-                    onUpdateSettings({
-                      beatFlash: !settings.beatFlash,
-                    })
-                  }
-                  className={`w-9 h-5 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                    settings.beatFlash ? 'bg-cyan-500' : 'bg-slate-700'
-                  }`}
-                >
-                  <span
-                    className={`block w-4 h-4 rounded-full bg-white transition-transform ${
-                      settings.beatFlash ? 'translate-x-4' : 'translate-x-0'
+              {/* Background Flash (On Beat) Toggle & Opacity Control */}
+              <div className="space-y-2.5 pt-1 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-200">Background Flash</div>
+                    <p className="text-[10.5px] text-slate-400 leading-snug">
+                      Trigger a beat-synced background color flash using active beat colors.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Background Flash"
+                    aria-checked={Boolean(settings.beatFlash)}
+                    onClick={() =>
+                      onUpdateSettings({
+                        beatFlash: !settings.beatFlash,
+                      })
+                    }
+                    className={`w-9 h-5 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                      settings.beatFlash ? 'bg-cyan-500' : 'bg-slate-700'
                     }`}
-                  />
-                </button>
+                  >
+                    <span
+                      className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                        settings.beatFlash ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {settings.beatFlash && (() => {
+                  const flashOpacity = Math.max(
+                    0,
+                    Math.min(1, settings.beatFlashOpacity ?? 0.55)
+                  );
+                  const usingBeatMapping = Boolean(settings.beatColorMappingEnabled);
+                  const lowColor = settings.beatColorLow ?? '#f43f5e';
+                  const midColor = settings.beatColorMid ?? '#a855f7';
+                  const highColor = settings.beatColorHigh ?? '#22d3ee';
+
+                  return (
+                    <div className="rounded-lg bg-[#0d1118]/90 border border-white/[0.07] p-2.5 space-y-2">
+                      <div>
+                        <div className="flex justify-between text-[11px] mb-1">
+                          <span className="text-slate-300">
+                            Flash Opacity
+                            {midiMappingBadges?.beatFlashOpacity && (
+                              <span className="ml-1.5 font-mono text-[10px] text-cyan-400/85">
+                                · {midiMappingBadges.beatFlashOpacity}
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono tabular-nums text-cyan-400">
+                            {flashOpacity <= 0.005 ? 'Off' : `${Math.round(flashOpacity * 100)}%`}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background Flash Opacity"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={flashOpacity}
+                          onChange={(e) =>
+                            onUpdateSettings({
+                              beatFlashOpacity: parseFloat(e.target.value),
+                            })
+                          }
+                          className="studio-range w-full"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-400">
+                        <span className="truncate">
+                          {usingBeatMapping
+                            ? 'Source · Beat Color Mapping'
+                            : 'Source · Active Theme Colors'}
+                        </span>
+                        <span className="flex items-center gap-1 shrink-0" aria-hidden="true">
+                          {usingBeatMapping ? (
+                            <>
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                                style={{ backgroundColor: lowColor }}
+                              />
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                                style={{ backgroundColor: midColor }}
+                              />
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                                style={{ backgroundColor: highColor }}
+                              />
+                            </>
+                          ) : (
+                            <>
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                                style={{ backgroundColor: settings.primaryColor }}
+                              />
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                                style={{ backgroundColor: settings.secondaryColor }}
+                              />
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {settings.beatDetection || settings.beatFlash ? (
@@ -3525,7 +3661,7 @@ export function ControlSidebar({
                     drum peaks and trigger shockwave, burst &amp; flash animations.
                   </p>
 
-                  {settings.beatDetection && (
+                  {(settings.beatDetection || settings.beatFlash) && (
                     <div className="pt-2.5 mt-1 border-t border-white/[0.06] space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0">
@@ -6255,8 +6391,149 @@ export function ControlSidebar({
 
             <hr className="border-white/[0.07]" />
 
+            {/* Sync Colors to Cover Art */}
+            <section className="space-y-3" aria-label="Sync Colors to Cover Art">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="text-xs font-semibold text-slate-200">
+                    Sync Colors to Cover Art
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    Link visualizer primary color to the dominant color of your album artwork.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Sync Colors to Cover Art"
+                  aria-checked={Boolean(settings.syncColorsToCoverArt)}
+                  onClick={() => {
+                    const next = !settings.syncColorsToCoverArt;
+                    if (onToggleSyncColorsToCoverArt) {
+                      onToggleSyncColorsToCoverArt(next);
+                    } else {
+                      onUpdateSettings({ syncColorsToCoverArt: next });
+                    }
+                  }}
+                  className={`w-10 h-5 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                    settings.syncColorsToCoverArt ? 'bg-cyan-400' : 'bg-white/[0.14]'
+                  }`}
+                >
+                  <span
+                    className={`block w-4 h-4 rounded-full bg-[#090b10] transition-transform ${
+                      settings.syncColorsToCoverArt ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {coverArtPalette ? (
+                <div className="rounded-lg bg-[#090b10]/80 border border-white/[0.08] p-2.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-3.5 h-3.5 rounded-sm border border-white/25 shrink-0"
+                        style={{ backgroundColor: coverArtPalette.dominantColor }}
+                        title={`Dominant ${coverArtPalette.dominantColor}`}
+                      />
+                      <span className="font-mono tabular-nums uppercase text-slate-200 shrink-0">
+                        {coverArtPalette.dominantColor}
+                      </span>
+                      <span className="text-slate-500 truncate">
+                        · {coverArtPalette.source === 'album' ? 'Album Art' : 'Background Cover'}
+                        {coverArtPalette.imageName ? ` · ${coverArtPalette.imageName}` : ''}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onSyncColorsFromCoverNow?.()}
+                      className="px-2 py-1 rounded-md text-[10.5px] font-medium bg-white/[0.06] hover:bg-cyan-500/20 text-cyan-300 border border-white/[0.08] hover:border-cyan-400/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      title="Extract dominant color and apply to Primary Color"
+                    >
+                      Apply Now
+                    </button>
+                  </div>
+
+                  {coverArtPalette.swatches.length > 0 && (
+                    <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                      <div className="flex items-center justify-between text-[10.5px] text-slate-400">
+                        <span>Extracted Cover Swatches</span>
+                        <span className="text-slate-500">Click accent for Secondary</span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {coverArtPalette.swatches.map((hex, idx) => {
+                          const isPrimary =
+                            idx === 0 &&
+                            settings.primaryColor.toLowerCase() === hex.toLowerCase();
+                          const isSecondary =
+                            idx > 0 &&
+                            settings.secondaryColor.toLowerCase() === hex.toLowerCase();
+                          return (
+                            <button
+                              key={`${hex}-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                if (idx === 0) {
+                                  onSyncColorsFromCoverNow?.();
+                                } else {
+                                  onUpdateSettings({
+                                    themePreset: 'custom',
+                                    secondaryColor: hex,
+                                  });
+                                }
+                              }}
+                              title={
+                                idx === 0
+                                  ? `Dominant Primary ${hex.toUpperCase()}`
+                                  : `Set Secondary Color to ${hex.toUpperCase()}`
+                              }
+                              className={`p-1.5 rounded-md border text-left transition-colors cursor-pointer ${
+                                isPrimary || isSecondary
+                                  ? 'bg-cyan-500/15 border-cyan-400/50 text-slate-100'
+                                  : 'bg-[#121620] border-white/[0.08] text-slate-300 hover:border-white/[0.2]'
+                              }`}
+                            >
+                              <div
+                                className="h-3 w-full rounded-sm border border-white/15 mb-1"
+                                style={{ backgroundColor: hex }}
+                              />
+                              <div className="text-[9.5px] font-mono tabular-nums uppercase truncate">
+                                {idx === 0 ? 'Dom' : hex}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-lg bg-[#090b10]/70 border border-dashed border-white/[0.09] p-2.5 flex items-center justify-between gap-2.5">
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    No cover art loaded yet. Upload artwork to extract its dominant color.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onTabChange('media')}
+                    className="px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-cyan-300 border border-white/[0.08] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Upload Art
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <hr className="border-white/[0.07]" />
+
             <section className="space-y-3">
-              <h2 className="text-xs font-semibold text-slate-200">Custom Palette</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-slate-200">Custom Palette</h2>
+                {settings.syncColorsToCoverArt && (
+                  <span className="text-[10.5px] font-medium text-cyan-400">
+                    Primary linked to Cover Art
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 <label className="block space-y-1">
                   <span className="text-[11px] text-slate-400">Primary</span>
@@ -6268,6 +6545,7 @@ export function ControlSidebar({
                         onUpdateSettings({
                           themePreset: 'custom',
                           primaryColor: e.target.value,
+                          syncColorsToCoverArt: false,
                         })
                       }
                       className="w-5 h-5 rounded cursor-pointer bg-transparent border-0 p-0"

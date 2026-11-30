@@ -422,6 +422,10 @@ export function validateAndNormalizeSettings(
       ? obj.secondaryColor.trim()
       : fallback.secondaryColor,
     bgColor: isHexColor(obj.bgColor) ? obj.bgColor.trim() : fallback.bgColor,
+    syncColorsToCoverArt:
+      typeof obj.syncColorsToCoverArt === 'boolean'
+        ? obj.syncColorsToCoverArt
+        : fallback.syncColorsToCoverArt ?? false,
     autoCycleColor:
       typeof obj.autoCycleColor === 'boolean'
         ? obj.autoCycleColor
@@ -493,6 +497,9 @@ export function validateAndNormalizeSettings(
       typeof obj.beatFlash === 'boolean'
         ? obj.beatFlash
         : fallback.beatFlash ?? false,
+    beatFlashOpacity: Number(
+      clampNumber(obj.beatFlashOpacity, 0, 1, fallback.beatFlashOpacity ?? 0.55).toFixed(2)
+    ),
     beatColorMappingEnabled:
       typeof obj.beatColorMappingEnabled === 'boolean'
         ? obj.beatColorMappingEnabled

@@ -374,6 +374,20 @@ export function resolveExportDimensions(
   );
 }
 
+export function resolveExportPreviewDimensions(
+  aspectRatio: AspectRatioKey
+): { width: number; height: number } {
+  switch (aspectRatio) {
+    case '9:16':
+      return { width: 270, height: 480 };
+    case '1:1':
+      return { width: 360, height: 360 };
+    case '16:9':
+    default:
+      return { width: 480, height: 270 };
+  }
+}
+
 export const EXPORT_BITRATE_PRESETS: Array<{
   id: Exclude<ExportBitratePreset, 'custom'>;
   label: string;
@@ -494,6 +508,7 @@ export interface StudioSettings {
   primaryColor: string;
   secondaryColor: string;
   bgColor: string;
+  syncColorsToCoverArt?: boolean;
   autoCycleColor?: boolean;
   colorCycleSpeed?: number; // 0.25 - 8.0 rotations across track progress
   globalHueRotation?: number; // 0 - 360 degrees global palette hue shift
@@ -517,6 +532,7 @@ export interface StudioSettings {
   beatDetection: boolean;
   beatSensitivity: number; // 0.8 - 2.0
   beatFlash?: boolean; // briefly invert/flash background on beat triggers
+  beatFlashOpacity?: number; // 0 - 1 (controllable max opacity of beat-triggered background flash)
   beatColorMappingEnabled?: boolean; // interpolate visualizer colors across low/mid/high ranges on beat energy
   beatColorLow?: string; // hex color for low-frequency beat range
   beatColorMid?: string; // hex color for mid-frequency beat range
@@ -641,6 +657,14 @@ export interface Particle {
   maxLife: number;
 }
 
+export interface ExportOverrideOutput {
+  width: number;
+  height: number;
+  fps?: number;
+  videoBitrateMbps?: number;
+  audioBitrateKbps?: number;
+}
+
 export interface ExportProgressState {
   status: 'idle' | 'preparing' | 'rendering' | 'muxing' | 'completed' | 'error' | 'cancelled';
   currentFrame: number;
@@ -652,6 +676,85 @@ export interface ExportProgressState {
   downloadFileName?: string;
   fileSizeBytes?: number;
   elapsedMs?: number;
+}
+
+export interface ExportPreviewState extends ExportProgressState {
+  previewStartSec?: number;
+  previewEndSec?: number;
+  previewWidth?: number;
+  previewHeight?: number;
+  previewFps?: number;
+  settingsFingerprint?: string;
+}
+
+export function buildExportPreviewFingerprint(
+  settings: StudioSettings,
+  previewStartSec: number,
+  previewEndSec: number,
+  lyricsCount: number
+): string {
+  return JSON.stringify({
+    aspectRatio: settings.aspectRatio,
+    visualizerMode: settings.visualizerMode,
+    displayLayer: settings.displayLayer,
+    lyricsOnly: settings.lyricsOnly,
+    lyricsOnlyLayout: settings.lyricsOnlyLayout,
+    lyricStyle: settings.lyricStyle,
+    lyricFont: settings.lyricFont,
+    lyricPosition: settings.lyricPosition,
+    lyricSize: settings.lyricSize,
+    lyricLetterSpacing: settings.lyricLetterSpacing,
+    lyricShadowIntensity: settings.lyricShadowIntensity,
+    lyricBeatSync: settings.lyricBeatSync,
+    lyricPulseIntensity: settings.lyricPulseIntensity,
+    primaryColor: settings.primaryColor,
+    secondaryColor: settings.secondaryColor,
+    bgColor: settings.bgColor,
+    autoCycleColor: settings.autoCycleColor,
+    colorCycleSpeed: settings.colorCycleSpeed,
+    globalHueRotation: settings.globalHueRotation,
+    sensitivity: settings.sensitivity,
+    barCount: settings.barCount,
+    smoothing: settings.smoothing,
+    motionBlur: settings.motionBlur,
+    motionBlurPreset: settings.motionBlurPreset,
+    bloomIntensity: settings.bloomIntensity,
+    bloomPreset: settings.bloomPreset,
+    globalGlow: settings.globalGlow,
+    glitchIntensity: settings.glitchIntensity,
+    bassShake: settings.bassShake,
+    beatShake: settings.beatShake,
+    scanlineIntensity: settings.scanlineIntensity,
+    visualizerScale: settings.visualizerScale,
+    trackTitle: settings.trackTitle,
+    artistName: settings.artistName,
+    showTrackOverlay: settings.showTrackOverlay,
+    showSafeZone: settings.showSafeZone,
+    fadeType: settings.fadeType,
+    beatDetection: settings.beatDetection,
+    beatSensitivity: settings.beatSensitivity,
+    beatFlash: settings.beatFlash,
+    beatFlashOpacity: settings.beatFlashOpacity,
+    beatColorMappingEnabled: settings.beatColorMappingEnabled,
+    beatColorLow: settings.beatColorLow,
+    beatColorMid: settings.beatColorMid,
+    beatColorHigh: settings.beatColorHigh,
+    particleEnabled: settings.particleEnabled,
+    danceEnabled: settings.danceEnabled,
+    danceStyle: settings.danceStyle,
+    bgBlur: settings.bgBlur,
+    bgDim: settings.bgDim,
+    bgFit: settings.bgFit,
+    bgScale: settings.bgScale,
+    bgOffsetX: settings.bgOffsetX,
+    bgOffsetY: settings.bgOffsetY,
+    showCoverCard: settings.showCoverCard,
+    coverCardPosition: settings.coverCardPosition,
+    exportFps: settings.exportFps,
+    previewStartSec: Number(previewStartSec.toFixed(1)),
+    previewEndSec: Number(previewEndSec.toFixed(1)),
+    lyricsCount,
+  });
 }
 
 export interface BatchExportJob {

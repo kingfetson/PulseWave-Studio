@@ -1,5 +1,27 @@
-import * as tf from '@tensorflow/tfjs';
+import type * as TfNamespace from '@tensorflow/tfjs-core';
 import { audioBufferToWavBlob, extractWaveformPeaks } from './audioEngine';
+
+type TfModule = typeof TfNamespace;
+let tfModulePromise: Promise<TfModule> | null = null;
+
+async function loadTf(): Promise<TfModule> {
+  if (!tfModulePromise) {
+    tfModulePromise = (async () => {
+      const tfCore = await import('@tensorflow/tfjs-core');
+      // Dynamically register WebGL backend first, with CPU fallback loaded on demand
+      try {
+        await import('@tensorflow/tfjs-backend-webgl');
+      } catch {
+        // Ignore if WebGL backend fails to load in headless contexts
+      }
+      if (!tfCore.findBackend('webgl')) {
+        await import('@tensorflow/tfjs-backend-cpu');
+      }
+      return tfCore;
+    })();
+  }
+  return tfModulePromise;
+}
 
 export type SourceStemType = 'drums' | 'bass' | 'vocals' | 'melodic';
 
@@ -228,13 +250,16 @@ function yieldUiTick(): Promise<void> {
   });
 }
 
-async function ensureTfBackendReady(): Promise<string> {
+async function ensureTfBackendReady(tf: TfModule): Promise<string> {
   try {
     await tf.ready();
     const current = tf.getBackend();
     if (current) return current;
   } catch {
     // Fallback cleanly to CPU backend if WebGL shader context is unavailable
+  }
+  if (!tf.findBackend('cpu')) {
+    await import('@tensorflow/tfjs-backend-cpu');
   }
   await tf.setBackend('cpu');
   await tf.ready();
@@ -248,16 +273,21 @@ async function ensureTfBackendReady(): Promise<string> {
  *  - Onset flux kernel (3 frames x 5 bins): sharp transient attack detector for kicks & snares
  */
 interface TfStemFilterKernels {
-  horizHarmKernel: tf.Tensor4D;
-  vertPercKernel: tf.Tensor4D;
-  onsetFluxKernel: tf.Tensor4D;
-  bassFreqWeight: tf.Tensor4D;
-  vocalFormantWeight: tf.Tensor4D;
-  melodicBandWeight: tf.Tensor4D;
-  drumHiHatWeight: tf.Tensor4D;
+  horizHarmKernel: TfNamespace.Tensor4D;
+  vertPercKernel: TfNamespace.Tensor4D;
+  onsetFluxKernel: TfNamespace.Tensor4D;
+  bassFreqWeight: TfNamespace.Tensor4D;
+  vocalFormantWeight: TfNamespace.Tensor4D;
+  melodicBandWeight: TfNamespace.Tensor4D;
+  drumHiHatWeight: TfNamespace.Tensor4D;
 }
 
-function createTfStemFilterKernels(numBins: number, sampleRate: number, fftSize: number): TfStemFilterKernels {
+function createTfStemFilterKernels(
+  tf: TfModule,
+  numBins: number,
+  sampleRate: number,
+  fftSize: number
+): TfStemFilterKernels {
   // 11x3 temporal smoothing kernel
   const horizSizeT = 11;
   const horizSizeF = 3;
@@ -344,6 +374,7 @@ function createTfStemFilterKernels(numBins: number, sampleRate: number, fftSize:
  * packed as Float32Array of length `chunkFrames * numBins * 4`.
  */
 function inferTfStemMasksChunk(
+  tf: TfModule,
   magMidSlice: Float32Array,
   magSideSlice: Float32Array,
   chunkFrames: number,
@@ -353,8 +384,8 @@ function inferTfStemMasksChunk(
   return tf.tidy(() => {
     const midTensor = tf.tensor4d(magMidSlice, [1, chunkFrames, numBins, 1]);
     const sideTensor = tf.tensor4d(magSideSlice, [1, chunkFrames, numBins, 1]);
-    const totalMag = midTensor.add(sideTensor) as tf.Tensor4D;
-    const compressedMag = tf.pow(totalMag.add(1e-7), 0.55) as tf.Tensor4D;
+    const totalMag = tf.add(midTensor, sideTensor) as TfNamespace.Tensor4D;
+    const compressedMag = tf.pow(tf.add(totalMag, 1e-7), 0.55) as TfNamespace.Tensor4D;
 
     // Directional 2D-Convolutional feature maps
     const harmonicMap = tf.conv2d(compressedMag, kernels.horizHarmKernel, 1, 'same');
@@ -362,41 +393,50 @@ function inferTfStemMasksChunk(
     const onsetMap = tf.relu(tf.conv2d(compressedMag, kernels.onsetFluxKernel, 1, 'same'));
 
     // Center-pan dominance ratio: 1 = pure center (vocals/kick/bass), 0 = pure wide stereo (synths/reverb/guitars)
-    const centerRatio = midTensor.div(midTensor.add(sideTensor.mul(1.35)).add(1e-5));
-    const wideRatio = tf.scalar(1).sub(centerRatio);
+    const centerRatio = tf.div(
+      midTensor,
+      tf.add(tf.add(midTensor, tf.mul(sideTensor, 1.35)), 1e-5)
+    );
+    const wideRatio = tf.sub(tf.scalar(1), centerRatio);
 
     // Logit scoring for the 4 stem heads
     // 1. Drums: vertical percussive energy + onset transient flux + kick/hihat frequency priors
-    const drumsScore = percussiveMap
-      .mul(1.35)
-      .add(onsetMap.mul(1.9))
-      .mul(kernels.drumHiHatWeight)
-      .sub(harmonicMap.mul(0.32));
+    const drumsScore = tf.sub(
+      tf.mul(
+        tf.add(tf.mul(percussiveMap, 1.35), tf.mul(onsetMap, 1.9)),
+        kernels.drumHiHatWeight
+      ),
+      tf.mul(harmonicMap, 0.32)
+    );
 
     // 2. Bass: sustained harmonic low-end (<240Hz) minus sharp kick attack transients
-    const bassScore = harmonicMap
-      .mul(2.15)
-      .sub(onsetMap.mul(0.85))
-      .mul(kernels.bassFreqWeight);
+    const bassScore = tf.mul(
+      tf.sub(tf.mul(harmonicMap, 2.15), tf.mul(onsetMap, 0.85)),
+      kernels.bassFreqWeight
+    );
 
     // 3. Vocals: sustained harmonic energy * center-pan dominance * vocal formant weight
-    const vocalsScore = harmonicMap
-      .mul(1.75)
-      .mul(centerRatio.pow(tf.scalar(1.35)))
-      .mul(kernels.vocalFormantWeight)
-      .sub(percussiveMap.mul(0.28));
+    const vocalsScore = tf.sub(
+      tf.mul(
+        tf.mul(tf.mul(harmonicMap, 1.75), tf.pow(centerRatio, tf.scalar(1.35))),
+        kernels.vocalFormantWeight
+      ),
+      tf.mul(percussiveMap, 0.28)
+    );
 
     // 4. Melodic: harmonic energy * stereo width + off-vocal band presence
-    const melodicScore = harmonicMap
-      .mul(1.35)
-      .mul(wideRatio.mul(0.85).add(0.38))
-      .mul(kernels.melodicBandWeight)
-      .sub(percussiveMap.mul(0.2));
+    const melodicScore = tf.sub(
+      tf.mul(
+        tf.mul(tf.mul(harmonicMap, 1.35), tf.add(tf.mul(wideRatio, 0.85), 0.38)),
+        kernels.melodicBandWeight
+      ),
+      tf.mul(percussiveMap, 0.2)
+    );
 
     // Normalize relative scales & run softmax across stem axis for phase-coherent unity-sum masks
     const stacked = tf.concat([drumsScore, bassScore, vocalsScore, melodicScore], 3);
-    const localNorm = tf.max(compressedMag, 2, true).add(1e-4);
-    const scaledLogits = stacked.div(localNorm).mul(5.2);
+    const localNorm = tf.add(tf.max(compressedMag, 2, true), 1e-4);
+    const scaledLogits = tf.mul(tf.div(stacked, localNorm), 5.2);
     const masks = tf.softmax(scaledLogits, 3); // [1, chunkFrames, numBins, 4]
 
     return masks.dataSync() as Float32Array;
@@ -419,7 +459,8 @@ export async function separateSourceStemsWithAI(
   const { trackId, trackTitle, onProgress } = options;
 
   onProgress?.(2, 'Initializing TensorFlow.js audio engine...');
-  const aiBackend = await ensureTfBackendReady();
+  const tf = await loadTf();
+  const aiBackend = await ensureTfBackendReady(tf);
 
   const sr = sourceBuffer.sampleRate || 44100;
   const length = sourceBuffer.length;
@@ -502,7 +543,7 @@ export async function separateSourceStemsWithAI(
   }
 
   // Run TensorFlow.js 2D-Conv Neural Mask Inference in overlapping chunks to bound GPU/RAM footprint
-  const kernels = createTfStemFilterKernels(numBins, sr, fftSize);
+  const kernels = createTfStemFilterKernels(tf, numBins, sr, fftSize);
   const allMasks = new Float32Array(numFrames * numBins * 4);
   const chunkFrames = 256;
   const padFrames = 8;
@@ -517,7 +558,7 @@ export async function separateSourceStemsWithAI(
       const midSlice = midMagAll.subarray(winStart * numBins, winEnd * numBins);
       const sideSlice = sideMagAll.subarray(winStart * numBins, winEnd * numBins);
 
-      const chunkMasks = inferTfStemMasksChunk(midSlice, sideSlice, winCount, numBins, kernels);
+      const chunkMasks = inferTfStemMasksChunk(tf, midSlice, sideSlice, winCount, numBins, kernels);
 
       const copyOffset = fStart - winStart;
       const validFrames = fEnd - fStart;

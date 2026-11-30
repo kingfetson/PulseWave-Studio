@@ -1,6 +1,7 @@
 import { ArrayBufferTarget, Muxer as Mp4Muxer } from 'mp4-muxer';
 import { ArrayBufferTarget as WebmArrayBufferTarget, Muxer as WebmMuxer } from 'webm-muxer';
 import {
+  ExportOverrideOutput,
   ExportProgressState,
   LyricLine,
   MocapClipData,
@@ -49,6 +50,7 @@ export interface StartWorkerExportPayload {
   albumBitmap: ImageBitmap | null;
   fonts: WorkerFontDescriptor[];
   mocapClip?: MocapClipData | null;
+  overrideOutput?: ExportOverrideOutput;
 }
 
 export type WorkerIncomingMessage = StartWorkerExportPayload | { type: 'cancel' };
@@ -155,6 +157,7 @@ async function runWorkerExport(payload: StartWorkerExportPayload): Promise<void>
     albumBitmap,
     fonts,
     mocapClip,
+    overrideOutput,
   } = payload;
 
   if (
@@ -171,15 +174,20 @@ async function runWorkerExport(payload: StartWorkerExportPayload): Promise<void>
   let audioEncoder: AudioEncoder | null = null;
 
   try {
-    const { width, height } = resolveExportDimensions(
-      settings.aspectRatio,
-      settings.exportResolution
-    );
-    const fps = settings.exportFps;
+    const { width, height } = overrideOutput
+      ? { width: overrideOutput.width, height: overrideOutput.height }
+      : resolveExportDimensions(
+          settings.aspectRatio,
+          settings.exportResolution
+        );
+    const fps = overrideOutput?.fps ?? settings.exportFps;
     const clipDuration = length / sampleRate;
     const totalFrames = Math.max(1, Math.ceil(clipDuration * fps));
-    const videoBitrateBps = Math.round((settings.videoBitrateMbps || 8) * 1_000_000);
-    const audioBitrateBps = (settings.audioBitrateKbps || 192) * 1000;
+    const videoBitrateBps = Math.round(
+      (overrideOutput?.videoBitrateMbps ?? settings.videoBitrateMbps ?? 8) * 1_000_000
+    );
+    const audioBitrateBps =
+      (overrideOutput?.audioBitrateKbps ?? settings.audioBitrateKbps ?? 192) * 1000;
 
     const [, audioSelection] = await Promise.all([
       ensureWorkerFonts(fonts),

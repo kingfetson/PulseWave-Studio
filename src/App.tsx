@@ -1,11 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ControlSidebar } from './components/ControlSidebar';
-import { DjApplyMixPayload, DjStudioModal } from './components/DjStudioModal';
-import { ExportModal, ExportModalView } from './components/ExportModal';
+import type { DjApplyMixPayload } from './components/DjStudioModal';
+import type { ExportModalView } from './components/ExportModal';
 import { LinkDownloadModal } from './components/LinkDownloadModal';
 import { MidiMappingModal } from './components/MidiMappingModal';
-import { MixStudioModal } from './components/MixStudioModal';
 import { PreviewStage } from './components/PreviewStage';
+
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const DjStudioModal = lazy(() =>
+  import('./components/DjStudioModal').then((m) => ({ default: m.DjStudioModal }))
+);
+const MixStudioModal = lazy(() =>
+  import('./components/MixStudioModal').then((m) => ({ default: m.MixStudioModal }))
+);
 import { buildSyntheticAudioFrame } from './components/PresetThumbnail';
 import { ProjectsModal } from './components/ProjectsModal';
 import { ShareModal } from './components/ShareModal';
@@ -24,7 +33,9 @@ import {
   BatchCompletionSummary,
   BatchExportJob,
   BeatState,
+  buildExportPreviewFingerprint,
   createEmptyParticleFlowMap,
+  ExportPreviewState,
   ExportProfile,
   ExportProgressState,
   isProjectCompleted,
@@ -39,6 +50,7 @@ import {
   ProjectMetaSnapshot,
   ProjectStateVersionRecord,
   ProjectStatus,
+  resolveExportPreviewDimensions,
   SavedPreset,
   SceneTransitionState,
   ShareableVideoAsset,
@@ -61,6 +73,10 @@ import { computeAutoArrangeFraming } from './utils/autoArrange';
 import { parseMocapFile } from './utils/bvhParser';
 import { renderVisualizerFrame } from './utils/canvasRenderer';
 import { resolveAutoCycledColors } from './utils/colorHarmony';
+import {
+  ActiveCoverArtPalette,
+  resolveCoverArtPalette,
+} from './utils/coverColorExtractor';
 import {
   BrowserNotificationPermission,
   getBrowserNotificationPermission,
@@ -89,7 +105,7 @@ import {
   persistMidiEnabled,
   persistMidiMappings,
 } from './utils/midiMapping';
-import { exportProjectToMp4, sanitizeFileName } from './utils/mp4Exporter';
+import { sanitizeFileName } from './utils/fileName';
 import {
   createMixVideoFrameResolver,
   disposeMixClips,
@@ -140,6 +156,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   primaryColor: THEME_PRESETS[0].primaryColor,
   secondaryColor: THEME_PRESETS[0].secondaryColor,
   bgColor: THEME_PRESETS[0].bgColor,
+  syncColorsToCoverArt: false,
   autoCycleColor: false,
   colorCycleSpeed: 1,
   globalHueRotation: 0,
@@ -195,6 +212,7 @@ const DEFAULT_SETTINGS: StudioSettings = {
   beatDetection: false,
   beatSensitivity: 1.25,
   beatFlash: false,
+  beatFlashOpacity: 0.55,
   beatColorMappingEnabled: false,
   beatColorLow: '#f43f5e',
   beatColorMid: '#a855f7',
@@ -241,6 +259,14 @@ const DEFAULT_SETTINGS: StudioSettings = {
 };
 
 const INITIAL_EXPORT_STATE: ExportProgressState = {
+  status: 'idle',
+  currentFrame: 0,
+  totalFrames: 0,
+  percentage: 0,
+  message: '',
+};
+
+const INITIAL_EXPORT_PREVIEW_STATE: ExportPreviewState = {
   status: 'idle',
   currentFrame: 0,
   totalFrames: 0,
@@ -342,6 +368,7 @@ export default function App() {
   // Image overlays & motion capture clip
   const [bgImageName, setBgImageName] = useState<string | null>(null);
   const [albumImageName, setAlbumImageName] = useState<string | null>(null);
+  const [coverArtPalette, setCoverArtPalette] = useState<ActiveCoverArtPalette | null>(null);
   const [mocapClip, setMocapClip] = useState<MocapClipData | null>(null);
 
   // Multi-track Audio & Video Mixer state
@@ -356,12 +383,30 @@ export default function App() {
 
   // Export modal & batch queue state
   const [exportState, setExportState] = useState<ExportProgressState>(INITIAL_EXPORT_STATE);
+  const [exportPreviewState, setExportPreviewState] = useState<ExportPreviewState>(
+    INITIAL_EXPORT_PREVIEW_STATE
+  );
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [exportModalView, setExportModalView] = useState<ExportModalView>('single');
   const [lastSingleExportAsset, setLastSingleExportAsset] =
     useState<ShareableVideoAsset | null>(null);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [shareModalInitialAssetId, setShareModalInitialAssetId] = useState<string | null>(null);
+  const [hasMountedExportModal, setHasMountedExportModal] = useState(false);
+  const [hasMountedMixModal, setHasMountedMixModal] = useState(false);
+  const [hasMountedDjModal, setHasMountedDjModal] = useState(false);
+
+  useEffect(() => {
+    if (isExportModalOpen || exportState.status !== 'idle') setHasMountedExportModal(true);
+  }, [exportState.status, isExportModalOpen]);
+
+  useEffect(() => {
+    if (isMixModalOpen) setHasMountedMixModal(true);
+  }, [isMixModalOpen]);
+
+  useEffect(() => {
+    if (isDjModalOpen) setHasMountedDjModal(true);
+  }, [isDjModalOpen]);
   const [batchJobs, setBatchJobs] = useState<BatchExportJob[]>([]);
   const [isBatchRunning, setIsBatchRunning] = useState(false);
   const [autoDownloadBatch, setAutoDownloadBatch] = useState(true);
@@ -424,7 +469,9 @@ export default function App() {
   const beatMeterBarRef = useRef<HTMLDivElement | null>(null);
   const albumRotationRef = useRef<{ angle: number }>({ angle: 0 });
   const exportAbortRef = useRef<AbortController | null>(null);
+  const exportPreviewAbortRef = useRef<AbortController | null>(null);
   const lastSingleExportUrlRef = useRef<string | null>(null);
+  const exportPreviewUrlRef = useRef<string | null>(null);
 
   // Keep latest state accessible inside RAF loop & project autosave without stale closures
   const settingsRef = useRef(settings);
@@ -627,6 +674,15 @@ export default function App() {
         const img = new Image();
         img.onload = () => {
           bgImageRef.current = img;
+          setCoverArtPalette(
+            resolveCoverArtPalette({
+              albumImage: albumImageRef.current,
+              bgImage: img,
+              albumImageName: media.albumImageName,
+              bgImageName: media.bgImageName,
+              coverCardSource: snapshot.settings.coverCardSource,
+            })
+          );
         };
         img.src = bgUrl;
       } else {
@@ -654,12 +710,32 @@ export default function App() {
         const img = new Image();
         img.onload = () => {
           albumImageRef.current = img;
+          setCoverArtPalette(
+            resolveCoverArtPalette({
+              albumImage: img,
+              bgImage: bgImageRef.current,
+              albumImageName: media.albumImageName,
+              bgImageName: media.bgImageName,
+              coverCardSource: snapshot.settings.coverCardSource,
+            })
+          );
         };
         img.src = albumUrl;
       } else {
         albumImageRef.current = null;
       }
       setAlbumImageName(media.albumImageName);
+    }
+    if (bgChanged || albumChanged) {
+      setCoverArtPalette(
+        resolveCoverArtPalette({
+          albumImage: albumImageRef.current,
+          bgImage: bgImageRef.current,
+          albumImageName: media.albumImageName,
+          bgImageName: media.bgImageName,
+          coverCardSource: snapshot.settings.coverCardSource,
+        })
+      );
     }
 
     // 4. Synchronize mocap & multi-track mix assignments
@@ -887,12 +963,41 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleUndo, handleRedo]);
 
+  const refreshCoverArtPalette = useCallback(
+    (overrides?: {
+      albumImage?: HTMLImageElement | null;
+      bgImage?: HTMLImageElement | null;
+      albumImageName?: string | null;
+      bgImageName?: string | null;
+      coverCardSource?: StudioSettings['coverCardSource'];
+    }): ActiveCoverArtPalette | null => {
+      const palette = resolveCoverArtPalette({
+        albumImage:
+          overrides?.albumImage !== undefined ? overrides.albumImage : albumImageRef.current,
+        bgImage: overrides?.bgImage !== undefined ? overrides.bgImage : bgImageRef.current,
+        albumImageName:
+          overrides?.albumImageName !== undefined
+            ? overrides.albumImageName
+            : mediaMetaRef.current.albumImageName,
+        bgImageName:
+          overrides?.bgImageName !== undefined
+            ? overrides.bgImageName
+            : mediaMetaRef.current.bgImageName,
+        coverCardSource: overrides?.coverCardSource ?? settingsRef.current.coverCardSource,
+      });
+      setCoverArtPalette(palette);
+      return palette;
+    },
+    []
+  );
+
   const updateSettings = useCallback(
     (patch: Partial<StudioSettings>) => {
       const keys = Object.keys(patch);
       const coalescedKeys = new Set([
         'sensitivity',
         'beatSensitivity',
+        'beatFlashOpacity',
         'barCount',
         'smoothing',
         'motionBlur',
@@ -931,16 +1036,55 @@ export default function App() {
           ? `settings:${keys[0]}`
           : undefined;
 
+      let resolvedPatch = patch;
+      if (patch.coverCardSource !== undefined) {
+        const palette = refreshCoverArtPalette({ coverCardSource: patch.coverCardSource });
+        const syncEnabled = patch.syncColorsToCoverArt ?? settingsRef.current.syncColorsToCoverArt;
+        if (syncEnabled && palette && patch.primaryColor === undefined) {
+          resolvedPatch = {
+            ...patch,
+            themePreset: 'custom',
+            primaryColor: palette.dominantColor,
+          };
+        }
+      }
+
       commitHistory(
         (prev) => ({
           ...prev,
-          settings: { ...prev.settings, ...patch },
+          settings: { ...prev.settings, ...resolvedPatch },
         }),
         mergeKey
       );
     },
-    [commitHistory]
+    [commitHistory, refreshCoverArtPalette]
   );
+
+  const handleToggleSyncColorsToCoverArt = useCallback(
+    (nextEnabled: boolean) => {
+      const palette = refreshCoverArtPalette();
+      if (nextEnabled && palette) {
+        updateSettings({
+          syncColorsToCoverArt: true,
+          themePreset: 'custom',
+          primaryColor: palette.dominantColor,
+        });
+      } else {
+        updateSettings({ syncColorsToCoverArt: nextEnabled });
+      }
+    },
+    [refreshCoverArtPalette, updateSettings]
+  );
+
+  const handleSyncColorsFromCoverNow = useCallback(() => {
+    const palette = refreshCoverArtPalette();
+    if (!palette) return;
+    updateSettings({
+      syncColorsToCoverArt: true,
+      themePreset: 'custom',
+      primaryColor: palette.dominantColor,
+    });
+  }, [refreshCoverArtPalette, updateSettings]);
 
   useEffect(() => {
     if (!autoArrangeNotice) return;
@@ -1240,6 +1384,13 @@ export default function App() {
           : undefined
       );
 
+      const loadedPalette = loadedArt
+        ? refreshCoverArtPalette({
+            albumImage: loadedArt.img,
+            albumImageName: loadedArt.file.name,
+          })
+        : null;
+
       commitHistory(
         (prev) => ({
           ...prev,
@@ -1249,6 +1400,9 @@ export default function App() {
             ...(meta.artistName !== undefined ? { artistName: nextArtistName } : {}),
             ...(nextTrackTitle || nextArtistName ? { showTrackOverlay: true } : {}),
             ...(loadedArt ? { showCoverCard: true } : {}),
+            ...(loadedPalette && prev.settings.syncColorsToCoverArt
+              ? { themePreset: 'custom' as const, primaryColor: loadedPalette.dominantColor }
+              : {}),
           },
           media: nextMedia,
         }),
@@ -1259,7 +1413,12 @@ export default function App() {
       );
       setIsProjectDirty(true);
     },
-    [captureCurrentMediaSnapshot, commitHistory, decodeImageFileToElement]
+    [
+      captureCurrentMediaSnapshot,
+      commitHistory,
+      decodeImageFileToElement,
+      refreshCoverArtPalette,
+    ]
   );
 
   const handleAudioFileSelect = useCallback(
@@ -1371,6 +1530,12 @@ export default function App() {
               }
             : {}),
         });
+        const loadedPalette = loadedArt
+          ? refreshCoverArtPalette({
+              albumImage: loadedArt.img,
+              albumImageName: loadedArt.file.name,
+            })
+          : null;
         const nextProjectMeta = captureCurrentProjectMetaSnapshot();
         commitHistory(
           (prev) => ({
@@ -1387,6 +1552,9 @@ export default function App() {
                 : {}),
               ...(overrideTitle || overrideArtist ? { showTrackOverlay: true } : {}),
               ...(loadedArt ? { showCoverCard: true } : {}),
+              ...(loadedPalette && prev.settings.syncColorsToCoverArt
+                ? { themePreset: 'custom' as const, primaryColor: loadedPalette.dominantColor }
+                : {}),
             },
             media: nextMedia,
             projectMeta: nextProjectMeta,
@@ -1515,13 +1683,26 @@ export default function App() {
         bgImageRef.current = null;
         bgBlobRef.current = null;
         setBgImageName(null);
+        const fallbackPalette = refreshCoverArtPalette({ bgImage: null, bgImageName: null });
         const nextMedia = captureCurrentMediaSnapshot({
           bgImageName: null,
           bgImageBlob: null,
           bgImage: null,
         });
         commitHistory(
-          (prev) => ({ ...prev, media: nextMedia }),
+          (prev) => ({
+            ...prev,
+            ...(fallbackPalette && prev.settings.syncColorsToCoverArt
+              ? {
+                  settings: {
+                    ...prev.settings,
+                    themePreset: 'custom' as const,
+                    primaryColor: fallbackPalette.dominantColor,
+                  },
+                }
+              : {}),
+            media: nextMedia,
+          }),
           { label: 'Cleared backdrop image', kind: 'media' }
         );
         return;
@@ -1533,19 +1714,32 @@ export default function App() {
       img.onload = () => {
         bgImageRef.current = img;
         setBgImageName(file.name);
+        const palette = refreshCoverArtPalette({ bgImage: img, bgImageName: file.name });
         const nextMedia = captureCurrentMediaSnapshot({
           bgImageName: file.name,
           bgImageBlob: file,
           bgImage: img,
         });
         commitHistory(
-          (prev) => ({ ...prev, media: nextMedia }),
+          (prev) => ({
+            ...prev,
+            ...(palette && prev.settings.syncColorsToCoverArt
+              ? {
+                  settings: {
+                    ...prev.settings,
+                    themePreset: 'custom' as const,
+                    primaryColor: palette.dominantColor,
+                  },
+                }
+              : {}),
+            media: nextMedia,
+          }),
           { label: `Backdrop: ${file.name}`, kind: 'media' }
         );
       };
       img.src = url;
     },
-    [captureCurrentMediaSnapshot, commitHistory]
+    [captureCurrentMediaSnapshot, commitHistory, refreshCoverArtPalette]
   );
 
   const handleAlbumImageSelect = useCallback(
@@ -1559,13 +1753,29 @@ export default function App() {
         albumImageRef.current = null;
         albumBlobRef.current = null;
         setAlbumImageName(null);
+        const fallbackPalette = refreshCoverArtPalette({
+          albumImage: null,
+          albumImageName: null,
+        });
         const nextMedia = captureCurrentMediaSnapshot({
           albumImageName: null,
           albumImageBlob: null,
           albumImage: null,
         });
         commitHistory(
-          (prev) => ({ ...prev, media: nextMedia }),
+          (prev) => ({
+            ...prev,
+            ...(fallbackPalette && prev.settings.syncColorsToCoverArt
+              ? {
+                  settings: {
+                    ...prev.settings,
+                    themePreset: 'custom' as const,
+                    primaryColor: fallbackPalette.dominantColor,
+                  },
+                }
+              : {}),
+            media: nextMedia,
+          }),
           { label: 'Cleared cover art', kind: 'media' }
         );
         return;
@@ -1577,19 +1787,35 @@ export default function App() {
       img.onload = () => {
         albumImageRef.current = img;
         setAlbumImageName(file.name);
+        const palette = refreshCoverArtPalette({
+          albumImage: img,
+          albumImageName: file.name,
+        });
         const nextMedia = captureCurrentMediaSnapshot({
           albumImageName: file.name,
           albumImageBlob: file,
           albumImage: img,
         });
         commitHistory(
-          (prev) => ({ ...prev, media: nextMedia }),
+          (prev) => ({
+            ...prev,
+            ...(palette && prev.settings.syncColorsToCoverArt
+              ? {
+                  settings: {
+                    ...prev.settings,
+                    themePreset: 'custom' as const,
+                    primaryColor: palette.dominantColor,
+                  },
+                }
+              : {}),
+            media: nextMedia,
+          }),
           { label: `Cover Art: ${file.name}`, kind: 'media' }
         );
       };
       img.src = url;
     },
-    [captureCurrentMediaSnapshot, commitHistory]
+    [captureCurrentMediaSnapshot, commitHistory, refreshCoverArtPalette]
   );
 
   const handleCopyBgToAlbum = useCallback(() => {
@@ -1609,18 +1835,34 @@ export default function App() {
       albumImageRef.current = img;
       setAlbumImageName(targetName);
       setIsProjectDirty(true);
+      const palette = refreshCoverArtPalette({
+        albumImage: img,
+        albumImageName: targetName,
+      });
       const nextMedia = captureCurrentMediaSnapshot({
         albumImageName: targetName,
         albumImageBlob: blob,
         albumImage: img,
       });
       commitHistory(
-        (prev) => ({ ...prev, media: nextMedia }),
+        (prev) => ({
+          ...prev,
+          ...(palette && prev.settings.syncColorsToCoverArt
+            ? {
+                settings: {
+                  ...prev.settings,
+                  themePreset: 'custom' as const,
+                  primaryColor: palette.dominantColor,
+                },
+              }
+            : {}),
+          media: nextMedia,
+        }),
         { label: `Copied backdrop to cover`, kind: 'media' }
       );
     };
     img.src = url;
-  }, [captureCurrentMediaSnapshot, commitHistory]);
+  }, [captureCurrentMediaSnapshot, commitHistory, refreshCoverArtPalette]);
 
   const handleCopyAlbumToBg = useCallback(() => {
     const blob = albumBlobRef.current;
@@ -1639,18 +1881,34 @@ export default function App() {
       bgImageRef.current = img;
       setBgImageName(targetName);
       setIsProjectDirty(true);
+      const palette = refreshCoverArtPalette({
+        bgImage: img,
+        bgImageName: targetName,
+      });
       const nextMedia = captureCurrentMediaSnapshot({
         bgImageName: targetName,
         bgImageBlob: blob,
         bgImage: img,
       });
       commitHistory(
-        (prev) => ({ ...prev, media: nextMedia }),
+        (prev) => ({
+          ...prev,
+          ...(palette && prev.settings.syncColorsToCoverArt
+            ? {
+                settings: {
+                  ...prev.settings,
+                  themePreset: 'custom' as const,
+                  primaryColor: palette.dominantColor,
+                },
+              }
+            : {}),
+          media: nextMedia,
+        }),
         { label: `Copied cover to backdrop`, kind: 'media' }
       );
     };
     img.src = url;
-  }, [captureCurrentMediaSnapshot, commitHistory]);
+  }, [captureCurrentMediaSnapshot, commitHistory, refreshCoverArtPalette]);
 
   const handleMocapFileSelect = useCallback(
     async (
@@ -1876,8 +2134,26 @@ export default function App() {
           mixOptions: { ...mixOptionsRef.current },
         };
 
+        const loadedPalette = resolveCoverArtPalette({
+          albumImage: loadedAlbumImage,
+          bgImage: loadedBgImage,
+          albumImageName: record.albumImageBlob ? record.albumImageName : null,
+          bgImageName: record.bgImageBlob ? record.bgImageName : null,
+          coverCardSource: normalized.coverCardSource,
+        });
+        setCoverArtPalette(loadedPalette);
+
+        const syncedSettings =
+          normalized.syncColorsToCoverArt && loadedPalette
+            ? {
+                ...normalized,
+                themePreset: 'custom' as const,
+                primaryColor: loadedPalette.dominantColor,
+              }
+            : normalized;
+
         const loadedSnapshot: StudioSnapshot = {
-          settings: normalized,
+          settings: syncedSettings,
           lyrics: nextLyrics,
           media: nextMedia,
           projectMeta: nextProjectMeta,
@@ -2566,6 +2842,7 @@ export default function App() {
       setAudioFileName(null);
       setBgImageName(null);
       setAlbumImageName(null);
+      setCoverArtPalette(null);
       setMocapClip(null);
       setDuration(0);
       setTrimStart(0);
@@ -3028,12 +3305,17 @@ export default function App() {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Clean up retained single export URL and mix resources on unmount
+  // Clean up retained single export URL, preview URL, and mix resources on unmount
   useEffect(() => {
     return () => {
+      exportPreviewAbortRef.current?.abort();
       if (lastSingleExportUrlRef.current) {
         URL.revokeObjectURL(lastSingleExportUrlRef.current);
         lastSingleExportUrlRef.current = null;
+      }
+      if (exportPreviewUrlRef.current) {
+        URL.revokeObjectURL(exportPreviewUrlRef.current);
+        exportPreviewUrlRef.current = null;
       }
       mixVideoResolverRef.current?.dispose();
       mixVideoResolverRef.current = null;
@@ -3088,6 +3370,7 @@ export default function App() {
           : undefined;
 
       try {
+        const { exportProjectToMp4 } = await import('./utils/mp4Exporter');
         const result = await exportProjectToMp4({
           audioBuffer: targetBuffer,
           trimStart: activeTrimStart,
@@ -3152,6 +3435,161 @@ export default function App() {
     },
     [audioBuffer, isBatchRunning, trimStart, trimEnd, settings, lyrics, saveCurrentProject]
   );
+
+  // 5-second Low-Resolution Export Preview Renderer
+  const handleStartExportPreview = useCallback(
+    async (requestedStartSec?: number) => {
+      if (!audioBuffer || isBatchRunning) return;
+
+      const activeSettings = settingsRef.current;
+      const activeTrimStart = trimRef.current.trimStart;
+      const activeTrimEnd = trimRef.current.trimEnd;
+      const activeLyrics = lyricsRef.current;
+
+      const safeClipDuration = Math.max(0.5, activeTrimEnd - activeTrimStart);
+      const previewSpan = Math.min(5, safeClipDuration);
+      const maxStart = Math.max(activeTrimStart, activeTrimEnd - previewSpan);
+      const rawStart = requestedStartSec ?? activeTrimStart;
+      const previewStartSec = Number(
+        Math.max(activeTrimStart, Math.min(rawStart, maxStart)).toFixed(2)
+      );
+      const previewEndSec = Number(
+        Math.min(activeTrimEnd, previewStartSec + previewSpan).toFixed(2)
+      );
+
+      const previewDims = resolveExportPreviewDimensions(activeSettings.aspectRatio);
+      const previewFps = Math.min(24, activeSettings.exportFps);
+      const fingerprint = buildExportPreviewFingerprint(
+        activeSettings,
+        previewStartSec,
+        previewEndSec,
+        activeLyrics.length
+      );
+
+      if (audioElRef.current && !audioElRef.current.paused) {
+        audioElRef.current.pause();
+      }
+
+      exportPreviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      exportPreviewAbortRef.current = controller;
+
+      if (exportPreviewUrlRef.current) {
+        URL.revokeObjectURL(exportPreviewUrlRef.current);
+        exportPreviewUrlRef.current = null;
+      }
+
+      setExportPreviewState({
+        status: 'preparing',
+        currentFrame: 0,
+        totalFrames: Math.max(1, Math.ceil((previewEndSec - previewStartSec) * previewFps)),
+        percentage: 0,
+        message: `Preparing ${previewDims.width}×${previewDims.height} 5s preview...`,
+        previewStartSec,
+        previewEndSec,
+        previewWidth: previewDims.width,
+        previewHeight: previewDims.height,
+        previewFps,
+        settingsFingerprint: fingerprint,
+      });
+
+      const mixResolver = mixVideoResolverRef.current;
+      const resolveBgImageAtTime =
+        mixResolver && mixResolver.hasActiveVideo()
+          ? (t: number, w: number, h: number) => mixResolver.resolveExportFrame(t, w, h)
+          : undefined;
+
+      try {
+        const { exportProjectToMp4 } = await import('./utils/mp4Exporter');
+        const result = await exportProjectToMp4({
+          audioBuffer,
+          trimStart: previewStartSec,
+          trimEnd: previewEndSec,
+          settings: activeSettings,
+          lyrics: activeLyrics,
+          bgImage: bgImageRef.current,
+          albumImage: albumImageRef.current,
+          resolveBgImageAtTime,
+          mocapClip: mocapClipRef.current,
+          signal: controller.signal,
+          autoDownload: false,
+          customFileName: 'export-preview-5s',
+          overrideOutput: {
+            width: previewDims.width,
+            height: previewDims.height,
+            fps: previewFps,
+            videoBitrateMbps: 1.5,
+            audioBitrateKbps: 128,
+          },
+          onProgress: (next) => {
+            setExportPreviewState((prev) => ({
+              ...prev,
+              ...next,
+              previewStartSec,
+              previewEndSec,
+              previewWidth: previewDims.width,
+              previewHeight: previewDims.height,
+              previewFps,
+              settingsFingerprint: fingerprint,
+            }));
+          },
+        });
+
+        exportPreviewUrlRef.current = result.downloadUrl;
+        setExportPreviewState({
+          status: 'completed',
+          currentFrame: result.totalFrames,
+          totalFrames: result.totalFrames,
+          percentage: 100,
+          message: `Preview ready (${result.totalFrames} frames in ${(
+            result.elapsedMs / 1000
+          ).toFixed(1)}s)`,
+          downloadUrl: result.downloadUrl,
+          downloadFileName: result.downloadFileName,
+          fileSizeBytes: result.fileSizeBytes,
+          elapsedMs: result.elapsedMs,
+          previewStartSec,
+          previewEndSec,
+          previewWidth: previewDims.width,
+          previewHeight: previewDims.height,
+          previewFps,
+          settingsFingerprint: fingerprint,
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setExportPreviewState({
+            ...INITIAL_EXPORT_PREVIEW_STATE,
+            status: 'cancelled',
+            message: 'Preview render cancelled.',
+            previewStartSec,
+            previewEndSec,
+            previewWidth: previewDims.width,
+            previewHeight: previewDims.height,
+            previewFps,
+          });
+          return;
+        }
+        setExportPreviewState({
+          status: 'error',
+          currentFrame: 0,
+          totalFrames: 0,
+          percentage: 0,
+          message: 'Preview render failed',
+          error: err instanceof Error ? err.message : String(err),
+          previewStartSec,
+          previewEndSec,
+          previewWidth: previewDims.width,
+          previewHeight: previewDims.height,
+          previewFps,
+        });
+      }
+    },
+    [audioBuffer, isBatchRunning]
+  );
+
+  const handleCancelExportPreview = useCallback(() => {
+    exportPreviewAbortRef.current?.abort();
+  }, []);
 
   const handleApplyMixToStudio = useCallback(
     async (params: {
@@ -3613,12 +4051,20 @@ export default function App() {
           break;
         }
 
+        const jobStartMs = performance.now();
+        const estimatedTotalFrames = Math.max(
+          1,
+          Math.round(Math.max(0.5, job.trimEnd - job.trimStart) * (job.settings.exportFps || 30))
+        );
         setBatchJobs((prev) =>
           prev.map((j) =>
             j.id === job.id
               ? {
                   ...j,
                   status: 'rendering',
+                  currentFrame: 0,
+                  totalFrames: estimatedTotalFrames,
+                  elapsedMs: 0,
                   percentage: 0,
                   message: 'Initializing video & audio encoders...',
                 }
@@ -3638,6 +4084,7 @@ export default function App() {
             mixResolver && mixResolver.hasActiveVideo()
               ? (t: number, w: number, h: number) => mixResolver.resolveExportFrame(t, w, h)
               : undefined;
+          const { exportProjectToMp4 } = await import('./utils/mp4Exporter');
           const result = await exportProjectToMp4({
             audioBuffer,
             trimStart: job.trimStart,
@@ -3652,6 +4099,7 @@ export default function App() {
             autoDownload: autoDownloadBatchRef.current,
             customFileName,
             onProgress: (progress) => {
+              const liveElapsedMs = Math.max(1, Math.round(performance.now() - jobStartMs));
               setBatchJobs((prev) =>
                 prev.map((j) =>
                   j.id === job.id
@@ -3659,6 +4107,7 @@ export default function App() {
                         ...j,
                         currentFrame: progress.currentFrame,
                         totalFrames: progress.totalFrames,
+                        elapsedMs: liveElapsedMs,
                         percentage: progress.percentage,
                         message: progress.message,
                       }
@@ -3763,13 +4212,19 @@ export default function App() {
   }, []);
 
   const handleCloseExportModal = useCallback(() => {
+    exportPreviewAbortRef.current?.abort();
     if (
       exportState.downloadUrl &&
       exportState.downloadUrl !== lastSingleExportUrlRef.current
     ) {
       URL.revokeObjectURL(exportState.downloadUrl);
     }
+    if (exportPreviewUrlRef.current) {
+      URL.revokeObjectURL(exportPreviewUrlRef.current);
+      exportPreviewUrlRef.current = null;
+    }
     setExportState(INITIAL_EXPORT_STATE);
+    setExportPreviewState(INITIAL_EXPORT_PREVIEW_STATE);
     setIsExportModalOpen(false);
   }, [exportState.downloadUrl]);
 
@@ -3862,12 +4317,20 @@ export default function App() {
 
   const handleApplyPreset = useCallback(
     (preset: SavedPreset) => {
+      const palette = preset.settings.syncColorsToCoverArt
+        ? refreshCoverArtPalette({ coverCardSource: preset.settings.coverCardSource })
+        : null;
       commitHistory((prev) => ({
         ...prev,
-        settings: { ...preset.settings },
+        settings: {
+          ...preset.settings,
+          ...(palette
+            ? { themePreset: 'custom' as const, primaryColor: palette.dominantColor }
+            : {}),
+        },
       }));
     },
-    [commitHistory]
+    [commitHistory, refreshCoverArtPalette]
   );
 
   const handleDeletePreset = useCallback((id: string) => {
@@ -4313,6 +4776,9 @@ export default function App() {
           onAlbumImageSelect={handleAlbumImageSelect}
           albumImageName={albumImageName}
           hasAlbumImage={Boolean(albumImageName)}
+          coverArtPalette={coverArtPalette}
+          onToggleSyncColorsToCoverArt={handleToggleSyncColorsToCoverArt}
+          onSyncColorsFromCoverNow={handleSyncColorsFromCoverNow}
           onCopyBgToAlbum={handleCopyBgToAlbum}
           onCopyAlbumToBg={handleCopyAlbumToBg}
           onDownloadCoverThumbnail={handleDownloadCoverThumbnail}
@@ -4431,48 +4897,56 @@ export default function App() {
         </main>
       </div>
 
-      <ExportModal
-        isOpen={isExportModalOpen || exportState.status !== 'idle'}
-        view={exportModalView}
-        onViewChange={setExportModalView}
-        state={exportState}
-        onCancel={handleCancelExport}
-        onClose={handleCloseExportModal}
-        duration={duration}
-        currentTrimStart={trimStart}
-        currentTrimEnd={trimEnd}
-        currentSettings={settings}
-        savedPresets={savedPresets}
-        exportProfiles={[...customExportProfiles, ...BUILT_IN_EXPORT_PROFILES]}
-        onUpdateSettings={updateSettings}
-        onApplyExportProfile={handleApplyExportProfile}
-        onSaveExportProfile={handleSaveExportProfile}
-        onDeleteExportProfile={handleDeleteExportProfile}
-        batchJobs={batchJobs}
-        isBatchRunning={isBatchRunning}
-        autoDownloadBatch={autoDownloadBatch}
-        onToggleAutoDownloadBatch={setAutoDownloadBatch}
-        notifyOnBatchComplete={notifyOnBatchComplete}
-        notificationPermission={notificationPermission}
-        batchCompletionBanner={batchCompletionBanner}
-        onToggleNotifyOnBatchComplete={(val) => void handleToggleNotifyOnBatchComplete(val)}
-        onRequestNotificationPermission={() => void handleRequestNotificationPermission()}
-        onDismissBatchCompletionBanner={() => setBatchCompletionBanner(null)}
-        onAddBatchJobs={handleAddBatchJobs}
-        onUpdateBatchJob={handleUpdateBatchJob}
-        onMoveBatchJob={handleMoveBatchJob}
-        onDuplicateBatchJob={handleDuplicateBatchJob}
-        onRemoveBatchJob={handleRemoveBatchJob}
-        onPreviewBatchJob={handlePreviewBatchJob}
-        onClearBatchJobs={handleClearBatchJobs}
-        onStartBatchExport={() => void handleStartBatchExport()}
-        onDownloadAllBatch={handleDownloadAllBatch}
-        onStartSingleExport={() => void handleStartExport()}
-        onShareSingle={() => handleOpenShareModal('latest-single-export')}
-        onShareBatchJob={(job) => handleOpenShareModal(job.id)}
-        lyricsCount={lyrics.length}
-        onUploadCaptionsFile={handleUploadCaptionsFile}
-      />
+      <Suspense fallback={null}>
+        {(hasMountedExportModal || isExportModalOpen || exportState.status !== 'idle') && (
+          <ExportModal
+            isOpen={isExportModalOpen || exportState.status !== 'idle'}
+            view={exportModalView}
+            onViewChange={setExportModalView}
+            state={exportState}
+            previewState={exportPreviewState}
+            onCancel={handleCancelExport}
+            onClose={handleCloseExportModal}
+            duration={duration}
+            currentPlayheadTime={currentTime}
+            currentTrimStart={trimStart}
+            currentTrimEnd={trimEnd}
+            currentSettings={settings}
+            savedPresets={savedPresets}
+            exportProfiles={[...customExportProfiles, ...BUILT_IN_EXPORT_PROFILES]}
+            onUpdateSettings={updateSettings}
+            onApplyExportProfile={handleApplyExportProfile}
+            onSaveExportProfile={handleSaveExportProfile}
+            onDeleteExportProfile={handleDeleteExportProfile}
+            batchJobs={batchJobs}
+            isBatchRunning={isBatchRunning}
+            autoDownloadBatch={autoDownloadBatch}
+            onToggleAutoDownloadBatch={setAutoDownloadBatch}
+            notifyOnBatchComplete={notifyOnBatchComplete}
+            notificationPermission={notificationPermission}
+            batchCompletionBanner={batchCompletionBanner}
+            onToggleNotifyOnBatchComplete={(val) => void handleToggleNotifyOnBatchComplete(val)}
+            onRequestNotificationPermission={() => void handleRequestNotificationPermission()}
+            onDismissBatchCompletionBanner={() => setBatchCompletionBanner(null)}
+            onAddBatchJobs={handleAddBatchJobs}
+            onUpdateBatchJob={handleUpdateBatchJob}
+            onMoveBatchJob={handleMoveBatchJob}
+            onDuplicateBatchJob={handleDuplicateBatchJob}
+            onRemoveBatchJob={handleRemoveBatchJob}
+            onPreviewBatchJob={handlePreviewBatchJob}
+            onClearBatchJobs={handleClearBatchJobs}
+            onStartBatchExport={() => void handleStartBatchExport()}
+            onDownloadAllBatch={handleDownloadAllBatch}
+            onStartSingleExport={() => void handleStartExport()}
+            onStartPreviewRender={(startSec) => void handleStartExportPreview(startSec)}
+            onCancelPreviewRender={handleCancelExportPreview}
+            onShareSingle={() => handleOpenShareModal('latest-single-export')}
+            onShareBatchJob={(job) => handleOpenShareModal(job.id)}
+            lyricsCount={lyrics.length}
+            onUploadCaptionsFile={handleUploadCaptionsFile}
+          />
+        )}
+      </Suspense>
 
       <ShareModal
         isOpen={isShareModalOpen}
@@ -4549,8 +5023,10 @@ export default function App() {
         onClearAllMappings={handleClearAllMidiMappings}
       />
 
-      <MixStudioModal
-        isOpen={isMixModalOpen}
+      <Suspense fallback={null}>
+        {(hasMountedMixModal || isMixModalOpen) && (
+          <MixStudioModal
+            isOpen={isMixModalOpen}
         initialClips={mixClips}
         initialOptions={mixOptions}
         currentAudioBuffer={audioBuffer}
@@ -4595,11 +5071,15 @@ export default function App() {
         canUndo={canUndo}
         canRedo={canRedo}
         onUndo={handleUndo}
-        onRedo={handleRedo}
-      />
+            onRedo={handleRedo}
+          />
+        )}
+      </Suspense>
 
-      <DjStudioModal
-        isOpen={isDjModalOpen}
+      <Suspense fallback={null}>
+        {(hasMountedDjModal || isDjModalOpen) && (
+          <DjStudioModal
+            isOpen={isDjModalOpen}
         currentAudioBuffer={audioBuffer}
         currentAudioFileName={audioFileName}
         currentLyrics={lyrics}
@@ -4652,8 +5132,10 @@ export default function App() {
           setIsDjModalOpen(false);
           setIsMixModalOpen(true);
         }}
-        mixClipCount={mixClips.length}
-      />
+            mixClipCount={mixClips.length}
+          />
+        )}
+      </Suspense>
 
       <LinkDownloadModal
         isOpen={isLinkDownloadModalOpen}

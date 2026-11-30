@@ -199,6 +199,13 @@ import {
   STEM_FADER_TARGET_OPTIONS,
   StemMixerFaderTarget,
 } from '../utils/djSourceStemSplitter';
+import {
+  analyzeTrackBeatIntervals,
+  generateSmartAutoMixSegment,
+  SmartAutoMixTransitionSegment,
+  SmartCrossfadeBarsChoice,
+  SmartTempoSyncMode,
+} from '../utils/djSmartAutoMix';
 import { MixVideoFrameResolver } from '../utils/mixEngine';
 import { captureCanvasSnapshotPng } from '../utils/presetStorage';
 import {
@@ -209,6 +216,7 @@ import {
 import { ControlSidebar } from './ControlSidebar';
 import { buildSyntheticAudioFrame } from './PresetThumbnail';
 import { PreviewStage } from './PreviewStage';
+import { SmartAutoMixPanel } from './SmartAutoMixPanel';
 
 export interface DjApplyMixPayload {
   audioBuffer: AudioBuffer;
@@ -292,6 +300,7 @@ interface LiveDeckAudioChain {
   stemSources: Partial<Record<SourceStemType, AudioBufferSourceNode>>;
   stemPitchLockSessions: Partial<Record<SourceStemType, DjPitchLockPlaybackSession>>;
   stemGains: Partial<Record<SourceStemType, GainNode>>;
+  stemAnalysers: Partial<Record<SourceStemType, AnalyserNode>>;
   scratchSession: DjVinylScratchSession | null;
   isScratching: boolean;
   lowEq: BiquadFilterNode;
@@ -3125,6 +3134,278 @@ function BeatGridPhaseAlignmentCanvas({
   );
 }
 
+function formatSpectrumFrequencyHz(hz: number): string {
+  if (!Number.isFinite(hz) || hz <= 0) return '—';
+  if (hz >= 1000) {
+    return `${(hz / 1000).toFixed(hz >= 10000 ? 1 : 2).replace(/\.?0+$/, '')} kHz`;
+  }
+  return `${Math.round(hz)} Hz`;
+}
+
+function classifySpectrumDominantBand(hz: number): string {
+  if (hz < 90) return 'Sub';
+  if (hz < 250) return 'Bass';
+  if (hz < 650) return 'Low-Mid';
+  if (hz < 2200) return 'Mid';
+  if (hz < 6000) return 'Presence';
+  return 'Air';
+}
+
+const STEM_SPECTRUM_GRID_MARKS: Array<{ hz: number; label: string }> = [
+  { hz: 60, label: '60' },
+  { hz: 250, label: '250' },
+  { hz: 1000, label: '1k' },
+  { hz: 4000, label: '4k' },
+  { hz: 12000, label: '12k' },
+];
+
+function StemFrequencySpectrum({
+  deck,
+  stemKey,
+  stemLabel,
+  accentHex,
+  isPlaying,
+  stemRoutingEnabled,
+  effectiveGain,
+  getAnalyser,
+}: {
+  deck: 'A' | 'B';
+  stemKey: SourceStemType;
+  stemLabel: string;
+  accentHex: string;
+  isPlaying: boolean;
+  stemRoutingEnabled: boolean;
+  effectiveGain: number;
+  getAnalyser: (deck: 'A' | 'B', stemKey: SourceStemType) => AnalyserNode | null;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const peakReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const peakCapsRef = useRef<Float32Array>(new Float32Array(32));
+  const freqBinsRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const getAnalyserRef = useRef(getAnalyser);
+  getAnalyserRef.current = getAnalyser;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let rafId = 0;
+    let lastLabelUpdateMs = 0;
+
+    const minHz = 32;
+    const maxHz = 15500;
+    const logMin = Math.log10(minHz);
+    const logSpan = Math.log10(maxHz) - logMin;
+    const numBars = 32;
+
+    const renderFrame = (nowMs: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const cssW = Math.max(120, Math.round(rect.width || 220));
+      const cssH = Math.max(48, Math.round(rect.height || 58));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(cssH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      // Background
+      ctx.fillStyle = '#05070b';
+      ctx.fillRect(0, 0, cssW, cssH);
+
+      const plotBottom = cssH - 12;
+      const plotHeight = Math.max(20, plotBottom - 4);
+
+      // Subtle horizontal dB guide lines
+      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+      ctx.lineWidth = 1;
+      for (const ratio of [0.33, 0.66]) {
+        const y = Math.round(4 + plotHeight * ratio) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(cssW, y);
+        ctx.stroke();
+      }
+
+      // Logarithmic frequency grid ticks
+      ctx.font = '600 8px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      for (const mark of STEM_SPECTRUM_GRID_MARKS) {
+        const normX = (Math.log10(mark.hz) - logMin) / logSpan;
+        const x = Math.round(normX * cssW) + 0.5;
+        ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+        ctx.beginPath();
+        ctx.moveTo(x, 2);
+        ctx.lineTo(x, plotBottom);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(148,163,184,0.68)';
+        ctx.fillText(mark.label, Math.max(10, Math.min(cssW - 12, x)), cssH - 1);
+      }
+
+      const analyser = getAnalyserRef.current(deck, stemKey);
+      const canReadLive =
+        Boolean(analyser) && isPlaying && stemRoutingEnabled && effectiveGain > 0.02;
+      const caps = peakCapsRef.current;
+
+      let dominantHz = 0;
+      let dominantEnergy = 0;
+
+      if (canReadLive && analyser) {
+        const binCount = analyser.frequencyBinCount;
+        if (!freqBinsRef.current || freqBinsRef.current.length !== binCount) {
+          freqBinsRef.current = new Uint8Array(new ArrayBuffer(binCount));
+        }
+        const bins = freqBinsRef.current;
+        analyser.getByteFrequencyData(bins);
+
+        const sr = analyser.context.sampleRate || 44100;
+        const nyquist = sr / 2;
+        const binHz = nyquist / binCount;
+
+        // Track strongest raw bin (ignoring DC bin 0)
+        let peakVal = 0;
+        let peakBinIdx = 1;
+        for (let b = 1; b < binCount; b++) {
+          const val = bins[b];
+          if (val > peakVal) {
+            peakVal = val;
+            peakBinIdx = b;
+          }
+        }
+        if (peakVal > 18) {
+          dominantHz = peakBinIdx * binHz;
+          dominantEnergy = peakVal / 255;
+        }
+
+        const slotW = cssW / numBars;
+        const barW = Math.max(2, slotW - 1.5);
+        const grad = ctx.createLinearGradient(0, plotBottom, 0, 4);
+        grad.addColorStop(0, `${accentHex}55`);
+        grad.addColorStop(0.55, `${accentHex}cc`);
+        grad.addColorStop(1, accentHex);
+
+        for (let i = 0; i < numBars; i++) {
+          const fStart = Math.pow(10, logMin + (i / numBars) * logSpan);
+          const fEnd = Math.pow(10, logMin + ((i + 1) / numBars) * logSpan);
+          const bStart = Math.max(1, Math.min(binCount - 1, Math.floor(fStart / binHz)));
+          const bEnd = Math.max(bStart, Math.min(binCount - 1, Math.ceil(fEnd / binHz)));
+
+          let bandPeak = 0;
+          let bandSum = 0;
+          for (let b = bStart; b <= bEnd; b++) {
+            const v = bins[b] / 255;
+            if (v > bandPeak) bandPeak = v;
+            bandSum += v;
+          }
+          const avg = bandSum / (bEnd - bStart + 1);
+          const level = Math.min(1, Math.pow(bandPeak * 0.68 + avg * 0.32, 0.88));
+
+          caps[i] = Math.max(level, caps[i] * 0.935);
+
+          const x = i * slotW + 0.75;
+          const h = Math.max(1.5, level * (plotHeight - 2));
+          ctx.fillStyle = grad;
+          ctx.fillRect(x, plotBottom - h, barW, h);
+
+          if (caps[i] > 0.04) {
+            const capY = Math.max(4, plotBottom - caps[i] * (plotHeight - 2) - 1.5);
+            ctx.fillStyle = '#f8fafc';
+            ctx.globalAlpha = 0.75;
+            ctx.fillRect(x, capY, barW, 1.5);
+            ctx.globalAlpha = 1;
+          }
+        }
+      } else {
+        // Gentle decay when paused/muted so bars settle smoothly
+        const slotW = cssW / numBars;
+        const barW = Math.max(2, slotW - 1.5);
+        for (let i = 0; i < numBars; i++) {
+          caps[i] *= 0.85;
+          const x = i * slotW + 0.75;
+          const h = Math.max(1.5, caps[i] * (plotHeight - 2));
+          ctx.fillStyle = effectiveGain <= 0.02 ? 'rgba(100,116,139,0.28)' : `${accentHex}38`;
+          ctx.fillRect(x, plotBottom - h, barW, h);
+        }
+      }
+
+      ctx.restore();
+
+      if (peakReadoutRef.current && nowMs - lastLabelUpdateMs >= 85) {
+        lastLabelUpdateMs = nowMs;
+        if (!stemRoutingEnabled) {
+          peakReadoutRef.current.textContent = 'Bypassed';
+        } else if (effectiveGain <= 0.02) {
+          peakReadoutRef.current.textContent = 'Muted';
+        } else if (!isPlaying) {
+          peakReadoutRef.current.textContent = 'Play deck';
+        } else if (dominantEnergy > 0.08 && dominantHz > 0) {
+          peakReadoutRef.current.textContent = `${formatSpectrumFrequencyHz(dominantHz)} · ${classifySpectrumDominantBand(dominantHz)}`;
+        } else {
+          peakReadoutRef.current.textContent = 'Quiet';
+        }
+      }
+
+      if (
+        (isPlaying && stemRoutingEnabled && effectiveGain > 0.02) ||
+        caps.some((v) => v > 0.02)
+      ) {
+        rafId = requestAnimationFrame(renderFrame);
+      }
+    };
+
+    rafId = requestAnimationFrame(renderFrame);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [accentHex, deck, effectiveGain, isPlaying, stemKey, stemRoutingEnabled]);
+
+  return (
+    <div className="bg-[#05070b] border border-white/[0.08] rounded-md p-1.5 space-y-1">
+      <div className="flex items-center justify-between gap-1.5 px-0.5">
+        <span className="text-[8.5px] font-semibold uppercase tracking-wider text-slate-400">
+          Live Spectrum
+        </span>
+        <span
+          ref={peakReadoutRef}
+          style={{
+            color:
+              effectiveGain <= 0.02 || !stemRoutingEnabled
+                ? '#94a3b8'
+                : isPlaying
+                  ? accentHex
+                  : '#cbd5e1',
+          }}
+          className="text-[9px] font-mono font-semibold tabular-nums truncate"
+          aria-label={`${stemLabel} dominant frequency`}
+        >
+          {!stemRoutingEnabled
+            ? 'Bypassed'
+            : effectiveGain <= 0.02
+              ? 'Muted'
+              : isPlaying
+                ? 'Listening...'
+                : 'Play deck'}
+        </span>
+      </div>
+      <canvas
+        ref={canvasRef}
+        aria-label={`Deck ${deck} ${stemLabel} real-time frequency spectrum`}
+        className="w-full h-[58px] rounded block"
+      />
+    </div>
+  );
+}
+
 export function DjStudioModal({
   isOpen,
   currentAudioBuffer,
@@ -3316,6 +3597,18 @@ export function DjStudioModal({
   const [previewTimeSec, setPreviewTimeSec] = useState(0);
   const [previewLoop, setPreviewLoop] = useState(true);
   const [previewError, setPreviewError] = useState<string | null>(null);
+
+  // Smart Auto-Mix (Client-side Beat Interval Detection & BPM-Synchronized Crossfade Segment)
+  const [smartCrossfadeBars, setSmartCrossfadeBars] = useState<SmartCrossfadeBarsChoice>('auto');
+  const [smartTempoSyncMode, setSmartTempoSyncMode] = useState<SmartTempoSyncMode>('match-a');
+  const [smartTransitionStyle, setSmartTransitionStyle] = useState<DjTransitionStyle | 'auto'>('auto');
+  const [smartAutoMixSegment, setSmartAutoMixSegment] =
+    useState<SmartAutoMixTransitionSegment | null>(null);
+  const [isGeneratingSmartMix, setIsGeneratingSmartMix] = useState(false);
+  const [smartMixError, setSmartMixError] = useState<string | null>(null);
+  const [isSmartMixPlaying, setIsSmartMixPlaying] = useState(false);
+  const [smartMixPlayheadSec, setSmartMixPlayheadSec] = useState(0);
+  const [smartMixLoop, setSmartMixLoop] = useState(true);
 
   // Master Output Brick-Wall Limiter & Auto Peak-Gain state
   const [limiterEnabled, setLimiterEnabled] = useState(true);
@@ -3562,6 +3855,9 @@ export function DjStudioModal({
   const previewStartPerfRef = useRef(0);
   const previewStartOffsetRef = useRef(0);
   const previewRenderSeqRef = useRef(0);
+  const smartMixSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const smartMixStartPerfRef = useRef(0);
+  const smartMixStartOffsetRef = useRef(0);
   const masterBeatClockRef = useRef<MasterBeatClockState>({ phase: 0, beatIndex: 0 });
   const beatGridGlowSubscribersRef = useRef<Set<() => void>>(new Set());
   const registerBeatPulseDraw = useCallback((fn: () => void) => {
@@ -3730,6 +4026,12 @@ export function DjStudioModal({
   isPreviewPlayingRef.current = isPreviewPlaying;
   const previewLoopRef = useRef(previewLoop);
   previewLoopRef.current = previewLoop;
+  const smartAutoMixSegmentRef = useRef(smartAutoMixSegment);
+  smartAutoMixSegmentRef.current = smartAutoMixSegment;
+  const isSmartMixPlayingRef = useRef(isSmartMixPlaying);
+  isSmartMixPlayingRef.current = isSmartMixPlaying;
+  const smartMixLoopRef = useRef(smartMixLoop);
+  smartMixLoopRef.current = smartMixLoop;
   const crossfaderRef = useRef(crossfader);
   crossfaderRef.current = crossfader;
   const deckAPlayingRef = useRef(deckAPlaying);
@@ -4112,6 +4414,17 @@ export function DjStudioModal({
         }
         chain.stemGains = {};
       }
+      if (chain.stemAnalysers) {
+        for (const stemAnalyser of Object.values(chain.stemAnalysers)) {
+          if (!stemAnalyser) continue;
+          try {
+            stemAnalyser.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        chain.stemAnalysers = {};
+      }
       if (chain.source) {
         try {
           chain.source.onended = null;
@@ -4241,6 +4554,20 @@ export function DjStudioModal({
     setIsPreviewPlaying(false);
   }, []);
 
+  const stopSmartMixPlayback = useCallback(() => {
+    if (smartMixSourceRef.current) {
+      try {
+        smartMixSourceRef.current.onended = null;
+        smartMixSourceRef.current.stop();
+        smartMixSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      smartMixSourceRef.current = null;
+    }
+    setIsSmartMixPlaying(false);
+  }, []);
+
   const stopLoopDeckPlayback = useCallback(() => {
     const chain = loopDeckChainRef.current;
     if (chain) {
@@ -4313,6 +4640,7 @@ export function DjStudioModal({
     stopDeckChain('B');
     stopAutoSetPlayback();
     stopTransitionPreviewPlayback();
+    stopSmartMixPlayback();
     stopLoopDeckPlayback();
     stopAllSamplerVoices();
     stopBeatSwapPreview();
@@ -4322,11 +4650,15 @@ export function DjStudioModal({
     stopBeatSwapPreview,
     stopDeckChain,
     stopLoopDeckPlayback,
+    stopSmartMixPlayback,
     stopTransitionPreviewPlayback,
   ]);
 
   // Live detected master BPM (follows active playing deck + live pitch, or Auto-Mix segment BPM)
   const detectedMasterBpm = useMemo(() => {
+    if (isSmartMixPlaying && smartAutoMixSegment) {
+      return Math.max(40, Math.min(240, smartAutoMixSegment.targetBpm));
+    }
     if (isAutoSetPlaying && renderedSchedule && renderedSchedule.segments.length > 0) {
       const activeSeg =
         renderedSchedule.segments.find((seg) => {
@@ -4366,7 +4698,9 @@ export function DjStudioModal({
     deckBScratching,
     deckBTrack,
     isAutoSetPlaying,
+    isSmartMixPlaying,
     renderedSchedule,
+    smartAutoMixSegment,
   ]);
   const detectedMasterBpmRef = useRef(detectedMasterBpm);
   detectedMasterBpmRef.current = detectedMasterBpm;
@@ -6895,6 +7229,7 @@ export function DjStudioModal({
         stemSources: {},
         stemPitchLockSessions: {},
         stemGains: {},
+        stemAnalysers: {},
         scratchSession: null,
         isScratching: false,
         lowEq,
@@ -7060,7 +7395,12 @@ export function DjStudioModal({
             const stemGain = ctx.createGain();
             stemGain.gain.value = gainsMap[stemKey];
             stemGain.connect(chain.lowEq);
+            const stemAnalyser = ctx.createAnalyser();
+            stemAnalyser.fftSize = 1024;
+            stemAnalyser.smoothingTimeConstant = 0.72;
+            stemGain.connect(stemAnalyser);
             chain.stemGains[stemKey] = stemGain;
+            chain.stemAnalysers[stemKey] = stemAnalyser;
 
             const sess = createDjPitchLockPlaybackSession({
               ctx,
@@ -7120,7 +7460,12 @@ export function DjStudioModal({
           const stemGain = ctx.createGain();
           stemGain.gain.value = gainsMap[stemKey];
           stemGain.connect(chain.lowEq);
+          const stemAnalyser = ctx.createAnalyser();
+          stemAnalyser.fftSize = 1024;
+          stemAnalyser.smoothingTimeConstant = 0.72;
+          stemGain.connect(stemAnalyser);
           chain.stemGains[stemKey] = stemGain;
+          chain.stemAnalysers[stemKey] = stemAnalyser;
 
           const stemSrc = ctx.createBufferSource();
           stemSrc.buffer = activeStems.stems[stemKey];
@@ -7602,6 +7947,16 @@ export function DjStudioModal({
           }
         }
         existingChain.stemGains = {};
+      }
+      if (existingChain?.stemAnalysers) {
+        for (const sAnalyser of Object.values(existingChain.stemAnalysers)) {
+          try {
+            sAnalyser?.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        existingChain.stemAnalysers = {};
       }
       if (existingChain) {
         existingChain.stemPlaybackActive = false;
@@ -9456,6 +9811,181 @@ export function DjStudioModal({
     ]
   );
 
+  // Automatic client-side beat interval profiles for Track 1 (Deck A) & Track 2 (Deck B)
+  const smartBeatProfileA = useMemo(
+    () =>
+      deckATrack
+        ? analyzeTrackBeatIntervals(deckATrack, settings.beatSensitivity)
+        : null,
+    [deckATrack, settings.beatSensitivity]
+  );
+  const smartBeatProfileB = useMemo(
+    () =>
+      deckBTrack
+        ? analyzeTrackBeatIntervals(deckBTrack, settings.beatSensitivity)
+        : null,
+    [deckBTrack, settings.beatSensitivity]
+  );
+
+  useEffect(() => {
+    if (
+      smartAutoMixSegment &&
+      (smartAutoMixSegment.trackAId !== deckATrackId ||
+        smartAutoMixSegment.trackBId !== deckBTrackId)
+    ) {
+      stopSmartMixPlayback();
+      setSmartAutoMixSegment(null);
+      setSmartMixPlayheadSec(0);
+    }
+  }, [deckATrackId, deckBTrackId, smartAutoMixSegment, stopSmartMixPlayback]);
+
+  const startSmartMixFromTime = useCallback(
+    async (
+      offsetSec: number,
+      overrideSegment?: SmartAutoMixTransitionSegment | null
+    ) => {
+      const target = overrideSegment ?? smartAutoMixSegmentRef.current;
+      if (!target?.audioBuffer) return;
+      stopAllDjPlayback();
+
+      const bus = await ensureMasterBus();
+      if (!bus) return;
+      const { ctx, master } = bus;
+
+      const buf = target.audioBuffer;
+      const safeOffset = Math.max(
+        0,
+        Math.min(Math.max(0.05, buf.duration - 0.05), offsetSec)
+      );
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(master);
+
+      smartMixSourceRef.current = src;
+      smartMixStartOffsetRef.current = safeOffset;
+      smartMixStartPerfRef.current = performance.now();
+      setSmartMixPlayheadSec(safeOffset);
+      setIsSmartMixPlaying(true);
+
+      src.onended = () => {
+        if (smartMixSourceRef.current === src) {
+          smartMixSourceRef.current = null;
+          if (smartMixLoopRef.current) {
+            void startSmartMixFromTime(0, target);
+          } else {
+            setIsSmartMixPlaying(false);
+            setSmartMixPlayheadSec(0);
+          }
+        }
+      };
+
+      src.start(0, safeOffset);
+    },
+    [ensureMasterBus, stopAllDjPlayback]
+  );
+
+  const handleGenerateSmartAutoMix = useCallback(async () => {
+    if (!deckATrack || !deckBTrack) {
+      setSmartMixError('Upload or load tracks into both Track 1 (Deck A) and Track 2 (Deck B) first.');
+      return;
+    }
+    setIsGeneratingSmartMix(true);
+    setSmartMixError(null);
+    stopSmartMixPlayback();
+    try {
+      const seg = await generateSmartAutoMixSegment(deckATrack, deckBTrack, {
+        crossfadeBars: smartCrossfadeBars,
+        tempoSyncMode: smartTempoSyncMode,
+        transitionStyle: smartTransitionStyle,
+        limiterEnabled,
+        limiterCeilingDb,
+        normalize: normalizeMixAudio,
+        beatSensitivity: settingsRef.current.beatSensitivity,
+      });
+      setSmartAutoMixSegment(seg);
+      setSmartMixPlayheadSec(0);
+      setStatusMessage(
+        `Smart Auto-Mix generated ${seg.summary} (${seg.trackATitle} → ${seg.trackBTitle}).`
+      );
+      await startSmartMixFromTime(0, seg);
+    } catch (err) {
+      setSmartMixError(
+        err instanceof Error ? err.message : 'Unable to generate synchronized crossfade segment.'
+      );
+    } finally {
+      setIsGeneratingSmartMix(false);
+    }
+  }, [
+    deckATrack,
+    deckBTrack,
+    limiterCeilingDb,
+    limiterEnabled,
+    normalizeMixAudio,
+    smartCrossfadeBars,
+    smartTempoSyncMode,
+    smartTransitionStyle,
+    startSmartMixFromTime,
+    stopSmartMixPlayback,
+  ]);
+
+  const handleApplySmartMixToCrossfade = useCallback(
+    (seg: SmartAutoMixTransitionSegment) => {
+      setTriggerMode('beats');
+      setBeatMatchTempo(true);
+      setAlignPhaseToBeat(true);
+      setCrossfadeBeats(seg.crossfadeBeats);
+      setTransitionStyle(seg.transitionStyle);
+      setDeckAOutLyricId(null);
+      setDeckBInLyricId(null);
+      setDeckAOutTime(seg.deckAOutSec);
+      setDeckBInTime(seg.deckBInSec);
+      setActiveBpmPreset(null);
+      setStatusMessage(
+        `Applied Smart Auto-Mix cues: Out A ${formatDjClock(seg.deckAOutSec)} → In B ${formatDjClock(seg.deckBInSec)} (${seg.crossfadeBeats}B @ ${seg.targetBpm.toFixed(1)} BPM).`
+      );
+    },
+    []
+  );
+
+  const handleRenderFullMixFromSmartMix = useCallback(
+    async (seg: SmartAutoMixTransitionSegment) => {
+      if (!deckATrack || !deckBTrack) return;
+      handleApplySmartMixToCrossfade(seg);
+      const nextPlan = buildDualDeckMixPlan(deckATrack, deckBTrack, {
+        triggerMode: 'beats',
+        transitionStyle: seg.transitionStyle,
+        videoMixStyle,
+        crossfadeBeats: seg.crossfadeBeats,
+        beatMatchTempo: true,
+        alignPhaseToBeat: true,
+        customOutTimeA: seg.deckAOutSec,
+        customInTimeB: seg.deckBInSec,
+      });
+      await buildAndRenderSet('dual', true, {
+        dualPlan: nextPlan,
+        transitionStyle: seg.transitionStyle,
+        startAtSec: Math.max(0, nextPlan.transitionStartSec - 2.0),
+      });
+    },
+    [buildAndRenderSet, deckATrack, deckBTrack, handleApplySmartMixToCrossfade, videoMixStyle]
+  );
+
+  const handleDownloadSmartMixWav = useCallback((seg: SmartAutoMixTransitionSegment) => {
+    const cleanA = seg.trackATitle.replace(/[^a-z0-9-_]+/gi, '-').replace(/^-|-$/g, '').slice(0, 28) || 'track-a';
+    const cleanB = seg.trackBTitle.replace(/[^a-z0-9-_]+/gi, '-').replace(/^-|-$/g, '').slice(0, 28) || 'track-b';
+    const url = URL.createObjectURL(seg.wavBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${cleanA}-x-${cleanB}-${Math.round(seg.targetBpm)}bpm-crossfade.wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setStatusMessage(
+      `Exported synchronized crossfade transition segment (${seg.totalDurationSec.toFixed(1)}s @ ${seg.targetBpm.toFixed(1)} BPM).`
+    );
+  }, []);
+
   const handleDjAutoCaptions = useCallback(() => {
     const targetBuffer = renderedMixBuffer ?? deckATrack?.audioBuffer ?? deckBTrack?.audioBuffer;
     if (targetBuffer) {
@@ -9626,6 +10156,14 @@ export function DjStudioModal({
         );
         setPreviewTimeSec(localPos);
         stageTime = aiTransitionPreviewRef.current.previewStartSec + localPos;
+      } else if (isSmartMixPlayingRef.current && smartAutoMixSegmentRef.current) {
+        const elapsed = (now - smartMixStartPerfRef.current) / 1000;
+        const localPos = Math.min(
+          smartAutoMixSegmentRef.current.totalDurationSec,
+          smartMixStartOffsetRef.current + elapsed
+        );
+        setSmartMixPlayheadSec(localPos);
+        stageTime = localPos;
       } else if (
         deckAPlayingRef.current ||
         deckBPlayingRef.current ||
@@ -9683,6 +10221,13 @@ export function DjStudioModal({
         const anchor = trk.downbeatTimes[0] ?? trk.beatTimes[0] ?? 0;
         const rawPeriod = 60 / Math.max(40, getEffectiveBpm(trk));
         const beatFloat = (stageTime - anchor) / rawPeriod;
+        masterBeatClockRef.current.phase = ((beatFloat % 1) + 1) % 1;
+        masterBeatClockRef.current.beatIndex = ((Math.floor(beatFloat + 0.0005) % 4) + 4) % 4;
+        syncedMasterClock = true;
+      } else if (isSmartMixPlayingRef.current && smartAutoMixSegmentRef.current) {
+        const seg = smartAutoMixSegmentRef.current;
+        const rawPeriod = 60 / Math.max(40, seg.targetBpm);
+        const beatFloat = (stageTime - seg.crossfadeStartInSegmentSec) / rawPeriod;
         masterBeatClockRef.current.phase = ((beatFloat % 1) + 1) % 1;
         masterBeatClockRef.current.beatIndex = ((Math.floor(beatFloat + 0.0005) % 4) + 4) % 4;
         syncedMasterClock = true;
@@ -9753,6 +10298,7 @@ export function DjStudioModal({
       const isAnyPlaying =
         isAutoSetPlayingRef.current ||
         isPreviewPlayingRef.current ||
+        isSmartMixPlayingRef.current ||
         deckAPlayingRef.current ||
         deckBPlayingRef.current ||
         deckAScratchingRef.current ||
@@ -10277,18 +10823,21 @@ export function DjStudioModal({
 
   const isAnyDjPlaying =
     isAutoSetPlaying ||
+    isSmartMixPlaying ||
     deckAPlaying ||
     deckBPlaying ||
     deckAScratching ||
     deckBScratching;
-  const stageDisplayTime = isAutoSetPlaying
-    ? autoSetTime
-    : deckAPlaying || deckBPlaying || deckAScratching || deckBScratching
-      ? (crossfader > 0.25 && (deckBPlaying || deckBScratching)) ||
-        (!(deckAPlaying || deckAScratching) && (deckBPlaying || deckBScratching))
-        ? deckBTime
-        : deckATime
-      : autoSetTime;
+  const stageDisplayTime = isSmartMixPlaying
+    ? smartMixPlayheadSec
+    : isAutoSetPlaying
+      ? autoSetTime
+      : deckAPlaying || deckBPlaying || deckAScratching || deckBScratching
+        ? (crossfader > 0.25 && (deckBPlaying || deckBScratching)) ||
+          (!(deckAPlaying || deckAScratching) && (deckBPlaying || deckBScratching))
+          ? deckBTime
+          : deckATime
+        : autoSetTime;
   const stageLyrics =
     currentLyrics.length > 0
       ? currentLyrics
@@ -11532,6 +12081,57 @@ export function DjStudioModal({
               );
             })()}
           </section>
+
+          {/* SMART AUTO-MIX: Client-Side Beat-Interval Detection & BPM-Synchronized Crossfade Segment */}
+          <SmartAutoMixPanel
+            deckATrack={deckATrack}
+            deckBTrack={deckBTrack}
+            profileA={smartBeatProfileA}
+            profileB={smartBeatProfileB}
+            isAnalyzingTracks={isAnalyzing}
+            onUploadTrackForDeck={(deck, files) => void handleImportFiles(files, deck)}
+            crossfadeBars={smartCrossfadeBars}
+            onCrossfadeBarsChange={setSmartCrossfadeBars}
+            tempoSyncMode={smartTempoSyncMode}
+            onTempoSyncModeChange={setSmartTempoSyncMode}
+            transitionStyle={smartTransitionStyle}
+            onTransitionStyleChange={setSmartTransitionStyle}
+            isGenerating={isGeneratingSmartMix}
+            error={smartMixError}
+            onDismissError={() => setSmartMixError(null)}
+            segment={smartAutoMixSegment}
+            isPlaying={isSmartMixPlaying}
+            playheadSec={smartMixPlayheadSec}
+            loopEnabled={smartMixLoop}
+            onToggleLoop={() => setSmartMixLoop((v) => !v)}
+            onGenerate={() => void handleGenerateSmartAutoMix()}
+            onPlayPause={() => {
+              if (isSmartMixPlaying) {
+                stopSmartMixPlayback();
+              } else if (smartAutoMixSegment) {
+                const startPos =
+                  smartMixPlayheadSec >= smartAutoMixSegment.totalDurationSec - 0.1
+                    ? 0
+                    : smartMixPlayheadSec;
+                void startSmartMixFromTime(startPos, smartAutoMixSegment);
+              }
+            }}
+            onSeek={(sec) => {
+              if (smartAutoMixSegment) {
+                void startSmartMixFromTime(sec, smartAutoMixSegment);
+              }
+            }}
+            onApplyToSmartCrossfade={handleApplySmartMixToCrossfade}
+            onRenderFullMix={(seg) => void handleRenderFullMixFromSmartMix(seg)}
+            onDownloadSegmentWav={handleDownloadSmartMixWav}
+            onDismissSegment={() => {
+              stopSmartMixPlayback();
+              setSmartAutoMixSegment(null);
+              setSmartMixPlayheadSec(0);
+              setSmartMixError(null);
+            }}
+            isRenderingFullMix={isRenderingSet}
+          />
 
           {/* AI AUTO-MIX ASSISTANT: Track Structure & Energy Match Transition Engine */}
           <div className="bg-[#121620] border border-fuchsia-400/25 rounded-xl p-3 space-y-2.5">
@@ -15726,7 +16326,7 @@ export function DjStudioModal({
                             </div>
 
                             {/* Stem Waveform Strip */}
-                            <div className="h-7 rounded bg-[#06080c] border border-white/[0.06] px-1 flex items-center gap-px overflow-hidden">
+                            <div className="h-6 rounded bg-[#06080c] border border-white/[0.06] px-1 flex items-center gap-px overflow-hidden">
                               {peaks.slice(0, 48).map((pk, idx) => (
                                 <div
                                   key={idx}
@@ -15740,6 +16340,21 @@ export function DjStudioModal({
                                 />
                               ))}
                             </div>
+
+                            {/* Individual Real-Time Stem Frequency Spectrum */}
+                            <StemFrequencySpectrum
+                              deck={sourceStemDeck}
+                              stemKey={meta.id}
+                              stemLabel={meta.label}
+                              accentHex={meta.accentHex}
+                              isPlaying={sourceStemDeck === 'A' ? deckAPlaying : deckBPlaying}
+                              stemRoutingEnabled={routingEnabled}
+                              effectiveGain={effGain}
+                              getAnalyser={(d, sk) =>
+                                (d === 'A' ? deckAChainRef.current : deckBChainRef.current)
+                                  ?.stemAnalysers[sk] ?? null
+                              }
+                            />
 
                             {/* Independent Stem Level Trim */}
                             <label className="block space-y-0.5">

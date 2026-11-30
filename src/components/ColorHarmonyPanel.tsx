@@ -61,6 +61,7 @@ export function ColorHarmonyPanel({ settings, onUpdateSettings }: ColorHarmonyPa
       primaryColor: palette.primaryColor,
       secondaryColor: palette.secondaryColor,
       bgColor: palette.bgColor,
+      syncColorsToCoverArt: false,
     });
   };
 
@@ -83,6 +84,7 @@ export function ColorHarmonyPanel({ settings, onUpdateSettings }: ColorHarmonyPa
       themePreset: 'custom',
       primaryColor: settings.secondaryColor,
       secondaryColor: settings.primaryColor,
+      syncColorsToCoverArt: false,
     });
   };
 
@@ -93,6 +95,7 @@ export function ColorHarmonyPanel({ settings, onUpdateSettings }: ColorHarmonyPa
       primaryColor: derived.primaryColor,
       secondaryColor: derived.secondaryColor,
       bgColor: derived.bgColor,
+      syncColorsToCoverArt: false,
     });
   };
 
