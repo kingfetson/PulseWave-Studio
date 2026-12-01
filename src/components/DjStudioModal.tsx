@@ -10813,6 +10813,19 @@ export function DjStudioModal({
     return () => cancelAnimationFrame(rafId);
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || isApplyingMix || isExporting) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      stopAllDjPlayback();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isApplyingMix, isExporting, stopAllDjPlayback, onClose]);
+
   if (!isOpen) return null;
 
   const masterBpmDisplay = deckATrack

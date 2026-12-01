@@ -120,6 +120,7 @@ export function PresetThumbnail({ settings }: PresetThumbnailProps) {
           settings.beatDetection ||
           settings.lyricBeatSync ||
           settings.beatFlash ||
+          settings.beatStrobe ||
           settings.danceEnabled
             ? 0.68
             : 0,
@@ -127,6 +128,7 @@ export function PresetThumbnail({ settings }: PresetThumbnailProps) {
           (settings.beatDetection ||
             Boolean(settings.lyricBeatSync) ||
             Boolean(settings.beatFlash) ||
+            Boolean(settings.beatStrobe) ||
             Boolean(settings.danceEnabled)) &&
           s === 0,
         beatShockwaves: sampleShockwaves,

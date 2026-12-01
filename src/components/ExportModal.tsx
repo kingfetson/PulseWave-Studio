@@ -1084,6 +1084,33 @@ export function ExportModal({
     return () => window.clearTimeout(t);
   }, [captionUploadNotice]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const singleBusy =
+      state.status === 'preparing' ||
+      state.status === 'rendering' ||
+      state.status === 'muxing';
+    const previewBusy =
+      previewState.status === 'preparing' ||
+      previewState.status === 'rendering' ||
+      previewState.status === 'muxing';
+    const busy = singleBusy || previewBusy || isBatchRunning || isExportingZip;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isOpen,
+    state.status,
+    previewState.status,
+    isBatchRunning,
+    isExportingZip,
+    onClose,
+  ]);
+
   if (!isOpen) return null;
 
   const activeContainerLabel = exportCaps

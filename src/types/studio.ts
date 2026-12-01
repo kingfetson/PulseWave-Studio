@@ -311,6 +311,8 @@ export type CoverCardSource = 'auto' | 'bg' | 'album';
 
 export type CoverCardPosition = 'top-left' | 'top-center' | 'center';
 
+export type WatermarkPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
 export type FadeType = 'linear' | 'logarithmic' | 'exponential';
 
 export type SceneTransitionType =
@@ -533,6 +535,8 @@ export interface StudioSettings {
   beatSensitivity: number; // 0.8 - 2.0
   beatFlash?: boolean; // briefly invert/flash background on beat triggers
   beatFlashOpacity?: number; // 0 - 1 (controllable max opacity of beat-triggered background flash)
+  beatStrobe?: boolean; // binary beat-synced background brightness strobe with hard cutoff
+  beatStrobeIntensity?: number; // 0 - 1 (binary strobe brightness boost intensity)
   beatColorMappingEnabled?: boolean; // interpolate visualizer colors across low/mid/high ranges on beat energy
   beatColorLow?: string; // hex color for low-frequency beat range
   beatColorMid?: string; // hex color for mid-frequency beat range
@@ -568,6 +572,8 @@ export interface StudioSettings {
   lyricShadowIntensity?: number; // 0 - 2.0 (0 = off, 1 = standard, 2 = deep contrast)
   lyricBeatSync?: boolean; // scale up & glow active lyrics on detected beats
   lyricPulseIntensity?: number; // 0 - 2.0 (beat sync scale/glow multiplier)
+  lyricSnapToBeat?: boolean; // automatically snap manual lyric sync timestamps to nearest waveform transient
+  lyricSnapWindowSec?: number; // 0.08 - 0.80 seconds snap search radius
   bgBlur: number; // 0 - 30
   bgDim: number; // 0 - 0.9
   bgFit?: BackgroundFitMode;
@@ -584,6 +590,10 @@ export interface StudioSettings {
   coverCardPosition?: CoverCardPosition;
   coverCardSize?: number; // 0.6 - 1.4
   coverCardRadius?: number; // 0 - 32px
+  watermarkEnabled?: boolean;
+  watermarkPosition?: WatermarkPosition;
+  watermarkOpacity?: number; // 0.15 - 1.0
+  watermarkSize?: number; // 0.5 - 1.6
   exportFps: 30 | 60;
   exportResolution: ExportResolution;
   bitratePreset: ExportBitratePreset;
@@ -735,6 +745,8 @@ export function buildExportPreviewFingerprint(
     beatSensitivity: settings.beatSensitivity,
     beatFlash: settings.beatFlash,
     beatFlashOpacity: settings.beatFlashOpacity,
+    beatStrobe: settings.beatStrobe,
+    beatStrobeIntensity: settings.beatStrobeIntensity,
     beatColorMappingEnabled: settings.beatColorMappingEnabled,
     beatColorLow: settings.beatColorLow,
     beatColorMid: settings.beatColorMid,
@@ -750,6 +762,10 @@ export function buildExportPreviewFingerprint(
     bgOffsetY: settings.bgOffsetY,
     showCoverCard: settings.showCoverCard,
     coverCardPosition: settings.coverCardPosition,
+    watermarkEnabled: settings.watermarkEnabled,
+    watermarkPosition: settings.watermarkPosition,
+    watermarkOpacity: settings.watermarkOpacity,
+    watermarkSize: settings.watermarkSize,
     exportFps: settings.exportFps,
     previewStartSec: Number(previewStartSec.toFixed(1)),
     previewEndSec: Number(previewEndSec.toFixed(1)),

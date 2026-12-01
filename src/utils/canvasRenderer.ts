@@ -25,6 +25,7 @@ import {
   resolveLyricFontFamily,
 } from './lyricDisplayRenderer';
 import { sampleParticleFlowMap } from './particleFlowMap';
+import { getPulseWaveLogoRenderAsset } from './watermarkAsset';
 
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
 export type RenderContext2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -1174,7 +1175,8 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
   const beatBoost = settings.beatDetection ? beatBurst : 0;
 
   const beatMappedColors =
-    settings.beatColorMappingEnabled && (settings.beatDetection || settings.beatFlash)
+    settings.beatColorMappingEnabled &&
+    (settings.beatDetection || settings.beatFlash || settings.beatStrobe)
       ? resolveBeatMappedColors({
           lowColor: settings.beatColorLow ?? '#f43f5e',
           midColor: settings.beatColorMid ?? '#a855f7',
@@ -1480,6 +1482,29 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
       ctx.globalCompositeOperation = 'screen';
       ctx.fillStyle = radialFlash;
       ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    }
+  }
+
+  // 1a-3. Background Strobe: binary beat-synced background brightness toggle with hard cutoff
+  const strobeIntensity = Math.max(0, Math.min(1, settings.beatStrobeIntensity ?? 0.75));
+  if (settings.beatStrobe && strobeIntensity > 0.005) {
+    const strobeImpulse = Math.max(beatTriggered ? 1 : 0, Math.min(1, beatBurst));
+    // Hard binary gate (~68ms window on detected beat onset) with instantaneous cut to OFF
+    const isStrobeOn = beatTriggered || strobeImpulse >= 0.56;
+    if (isStrobeOn) {
+      const liftAlpha = Math.min(0.95, 0.22 + strobeIntensity * 0.68);
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = `rgba(255, 255, 255, ${liftAlpha.toFixed(3)})`;
+      ctx.fillRect(0, 0, width, height);
+
+      if (strobeIntensity > 0.35) {
+        const punchAlpha = Math.min(0.65, (strobeIntensity - 0.35) * 0.85);
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `rgba(255, 255, 255, ${punchAlpha.toFixed(3)})`;
+        ctx.fillRect(0, 0, width, height);
+      }
       ctx.restore();
     }
   }
@@ -4571,11 +4596,61 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
     Boolean(isExport)
   );
 
+  // 4d. Optional Corner PulseWave Logo Watermark Overlay
+  if (settings.watermarkEnabled) {
+    renderCornerWatermarkOverlay(ctx, width, height, minDim, isPortrait, safePadX, safePadY, settings);
+  }
+
   // 5. Optional Safe-Zone & Composition Grid Guide (Preview only)
   if (!isExport && settings.showSafeZone) {
     renderSafeZoneGuide(ctx, width, height, minDim, isPortrait, settings.aspectRatio, lyricPosFrac);
   }
 
+  ctx.restore();
+}
+
+function renderCornerWatermarkOverlay(
+  ctx: RenderContext2D,
+  width: number,
+  height: number,
+  minDim: number,
+  isPortrait: boolean,
+  safePadX: number,
+  safePadY: number,
+  settings: StudioSettings
+): void {
+  const logoAsset = getPulseWaveLogoRenderAsset();
+  if (!logoAsset || logoAsset.width <= 0 || logoAsset.height <= 0) return;
+
+  const sizeScale = Math.max(0.5, Math.min(1.6, settings.watermarkSize ?? 1));
+  const opacity = Math.max(0.15, Math.min(1, settings.watermarkOpacity ?? 0.78));
+  const position = settings.watermarkPosition ?? 'bottom-right';
+
+  const targetWidth = Math.round(minDim * (isPortrait ? 0.22 : 0.17) * sizeScale);
+  const aspectRatio = logoAsset.width / logoAsset.height;
+  const targetHeight = Math.max(1, Math.round(targetWidth / aspectRatio));
+
+  const marginX = Math.max(12, Math.round(safePadX * 0.65));
+  const marginY = Math.max(12, Math.round(safePadY * 0.65));
+
+  const drawX =
+    position === 'top-left' || position === 'bottom-left'
+      ? marginX
+      : Math.max(marginX, width - marginX - targetWidth);
+  const drawY =
+    position === 'top-left' || position === 'top-right'
+      ? marginY
+      : Math.max(marginY, height - marginY - targetHeight);
+
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  if (!logoAsset.isTransparent) {
+    ctx.globalCompositeOperation = 'screen';
+  } else {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.48)';
+    ctx.shadowBlur = Math.max(6, Math.round(minDim * 0.012));
+  }
+  ctx.drawImage(logoAsset.source, drawX, drawY, targetWidth, targetHeight);
   ctx.restore();
 }
 

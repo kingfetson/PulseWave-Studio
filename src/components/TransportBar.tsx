@@ -6,6 +6,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  Magnet,
   Maximize2,
   Pause,
   Play,
@@ -16,8 +17,15 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { LyricLine } from '../types/studio';
 import { computeBufferMaxPeak, extractWaveformWindowPeaks } from '../utils/audioEngine';
 import { formatLrcTimestamp, formatShortTime } from '../utils/lrcParser';
+import {
+  describeTransientKind,
+  detectWaveformTransients,
+  snapTimestampToNearestTransient,
+  WaveformTransientAnalysis,
+} from '../utils/waveformTransients';
 
 interface TransportBarProps {
   hasAudio: boolean;
@@ -53,9 +61,15 @@ interface TransportBarProps {
   onAutoCaptions: () => void;
   onOpenBatchExport: () => void;
   onExport: () => void;
+  lyrics?: LyricLine[];
+  onLyricsChange?: (lyrics: LyricLine[]) => void;
+  waveformTransients?: WaveformTransientAnalysis | null;
+  lyricSnapToBeat?: boolean;
+  lyricSnapWindowSec?: number;
+  onToggleLyricSnapToBeat?: (enabled: boolean) => void;
 }
 
-type DragTarget = 'playhead' | 'start' | 'end' | 'pan' | 'minimap' | null;
+type DragTarget = 'playhead' | 'start' | 'end' | 'pan' | 'minimap' | 'lyric' | null;
 
 const RULER_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
 
@@ -113,6 +127,12 @@ export function TransportBar({
   onAutoCaptions,
   onOpenBatchExport,
   onExport,
+  lyrics = [],
+  onLyricsChange,
+  waveformTransients,
+  lyricSnapToBeat = true,
+  lyricSnapWindowSec = 0.3,
+  onToggleLyricSnapToBeat,
 }: TransportBarProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -123,6 +143,18 @@ export function TransportBar({
   const [trackWidth, setTrackWidth] = useState(600);
   const [tapPulse, setTapPulse] = useState(false);
   const tapPulseTimerRef = useRef<number | null>(null);
+
+  const [draggingLyricPreview, setDraggingLyricPreview] = useState<{
+    id: string;
+    time: number;
+    snapped: boolean;
+    deltaMs: number;
+    kindLabel: string | null;
+    startClientX: number;
+    hasMoved: boolean;
+  } | null>(null);
+  const draggingLyricRef = useRef(draggingLyricPreview);
+  draggingLyricRef.current = draggingLyricPreview;
 
   // Zoom & viewport window state
   const [zoom, setZoom] = useState(1);
@@ -135,6 +167,12 @@ export function TransportBar({
     initialViewStart: number;
     mode: 'wave' | 'minimap';
   } | null>(null);
+
+  const resolvedTransients = useMemo(() => {
+    if (waveformTransients) return waveformTransients;
+    if (!audioBuffer) return null;
+    return detectWaveformTransients(audioBuffer, { beatSensitivity });
+  }, [waveformTransients, audioBuffer, beatSensitivity]);
 
   const maxZoom = useMemo(() => {
     if (!hasAudio || duration <= 1) return 1;
@@ -499,6 +537,51 @@ export function TransportBar({
       ctx.roundRect(x, y, barW, barH, barW / 2);
       ctx.fill();
     }
+
+    // 4. Detected waveform transients along the lower rail
+    if (hasAudio && duration > 0 && resolvedTransients && resolvedTransients.transients.length > 0) {
+      const list = resolvedTransients.transients;
+      const showSubtleAll = lyricSnapToBeat || clampedZoom >= 1.5;
+      for (let i = 0; i < list.length; i++) {
+        const tr = list[i];
+        if (tr.timeSec < clampedViewStart - 0.02) continue;
+        if (tr.timeSec > viewEnd + 0.02) break;
+        if (!showSubtleAll && tr.strength < 0.48) continue;
+
+        const tx = timeToX(tr.timeSec);
+        if (tx < 0 || tx > trackWidth) continue;
+
+        const isSnapTarget =
+          draggingLyricPreview?.snapped &&
+          Math.abs(draggingLyricPreview.time - tr.timeSec) < 0.005;
+
+        const tickHeight = isSnapTarget
+          ? waveHeight
+          : Math.round(4 + tr.strength * (lyricSnapToBeat ? 9 : 6));
+        const alpha = isSnapTarget
+          ? 0.95
+          : lyricSnapToBeat
+          ? 0.28 + tr.strength * 0.42
+          : 0.16 + tr.strength * 0.25;
+
+        if (isSnapTarget) {
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.95)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(Math.round(tx) + 0.5, rulerHeight);
+          ctx.lineTo(Math.round(tx) + 0.5, totalHeight);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle =
+            tr.kind === 'vocal'
+              ? `rgba(251, 191, 36, ${alpha.toFixed(2)})`
+              : tr.kind === 'percussion'
+              ? `rgba(192, 132, 252, ${alpha.toFixed(2)})`
+              : `rgba(34, 211, 238, ${alpha.toFixed(2)})`;
+          ctx.fillRect(Math.round(tx), totalHeight - tickHeight, 1.5, tickHeight);
+        }
+      }
+    }
   }, [
     trackWidth,
     visiblePeaks,
@@ -510,6 +593,10 @@ export function TransportBar({
     primaryColor,
     clampedViewStart,
     viewEnd,
+    resolvedTransients,
+    lyricSnapToBeat,
+    clampedZoom,
+    draggingLyricPreview,
   ]);
 
   // Draw miniature full-track overview canvas when zoomed in
@@ -595,10 +682,52 @@ export function TransportBar({
         onTrimChange(trimStart, Math.min(duration, Number(nextEnd.toFixed(2))));
       } else if (dragTarget === 'playhead') {
         onSeek(Math.max(0, Math.min(duration, Number(time.toFixed(2)))));
+      } else if (dragTarget === 'lyric' && draggingLyricRef.current) {
+        const currentDrag = draggingLyricRef.current;
+        const moved = currentDrag.hasMoved || Math.abs(e.clientX - currentDrag.startClientX) > 3;
+        const clampedTime = Math.max(0, Math.min(Math.max(0, duration - 0.05), time));
+        if (lyricSnapToBeat && !e.altKey && resolvedTransients) {
+          const snapRes = snapTimestampToNearestTransient(clampedTime, resolvedTransients, {
+            maxWindowSec: lyricSnapWindowSec,
+          });
+          setDraggingLyricPreview({
+            ...currentDrag,
+            time: snapRes.snapped ? snapRes.snappedTime : Number(clampedTime.toFixed(2)),
+            snapped: snapRes.snapped,
+            deltaMs: snapRes.deltaMs,
+            kindLabel: snapRes.transient ? describeTransientKind(snapRes.transient.kind) : null,
+            hasMoved: moved,
+          });
+        } else {
+          setDraggingLyricPreview({
+            ...currentDrag,
+            time: Number(clampedTime.toFixed(2)),
+            snapped: false,
+            deltaMs: 0,
+            kindLabel: null,
+            hasMoved: moved,
+          });
+        }
       }
     };
 
     const handleUp = () => {
+      if (dragTarget === 'lyric' && draggingLyricRef.current) {
+        const finished = draggingLyricRef.current;
+        if (finished.hasMoved && onLyricsChange) {
+          const nextLyrics = lyrics
+            .map((cue) =>
+              cue.id === finished.id
+                ? { ...cue, time: Number(finished.time.toFixed(2)) }
+                : cue
+            )
+            .sort((a, b) => a.time - b.time);
+          onLyricsChange(nextLyrics);
+        } else if (!finished.hasMoved) {
+          onSeek(finished.time);
+        }
+        setDraggingLyricPreview(null);
+      }
       setDragTarget(null);
       panAnchorRef.current = null;
     };
@@ -619,6 +748,11 @@ export function TransportBar({
     maxViewStart,
     onTrimChange,
     onSeek,
+    lyricSnapToBeat,
+    lyricSnapWindowSec,
+    resolvedTransients,
+    lyrics,
+    onLyricsChange,
   ]);
 
   const timeToPct = (t: number) => ((t - clampedViewStart) / Math.max(0.01, viewSpan)) * 100;
@@ -790,8 +924,32 @@ export function TransportBar({
           )}
         </div>
 
-        {/* Zoom Controls */}
+        {/* Zoom & Snap-to-Beat Controls */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {onToggleLyricSnapToBeat && (
+            <button
+              type="button"
+              disabled={!hasAudio}
+              onClick={() => onToggleLyricSnapToBeat(!lyricSnapToBeat)}
+              aria-pressed={lyricSnapToBeat}
+              title={
+                resolvedTransients
+                  ? `AI Snap to Beat for lyric markers (${resolvedTransients.transients.length} waveform transients · ±${Math.round(lyricSnapWindowSec * 1000)}ms)`
+                  : 'AI Snap to Beat for lyric markers'
+              }
+              className={`px-2 py-1 rounded-md border text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                lyricSnapToBeat
+                  ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                  : 'bg-white/[0.04] border-white/[0.08] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Magnet
+                className={`w-3 h-3 ${lyricSnapToBeat ? 'text-cyan-300' : 'text-slate-400'}`}
+              />
+              <span>Snap to Beat</span>
+            </button>
+          )}
+
           <div className="flex items-center rounded-md bg-[#090b10] border border-white/[0.08] p-0.5">
             <button
               type="button"
@@ -991,6 +1149,92 @@ export function TransportBar({
                 </div>
               )}
 
+              {/* Interactive Lyric Cue Markers (click to seek, drag to move + Snap to Beat) */}
+              {lyrics.length > 0 &&
+                lyrics.map((cue) => {
+                  const isDraggingThis = draggingLyricPreview?.id === cue.id;
+                  const displayTime = isDraggingThis ? draggingLyricPreview.time : cue.time;
+                  if (displayTime < clampedViewStart - 0.02 || displayTime > viewEnd + 0.02) {
+                    return null;
+                  }
+                  const markerPct = Math.max(0, Math.min(100, timeToPct(displayTime)));
+                  const isActiveCue =
+                    Math.abs(currentTime - cue.time) < 0.35 || isDraggingThis;
+
+                  return (
+                    <div
+                      key={cue.id}
+                      role={onLyricsChange ? 'slider' : 'button'}
+                      tabIndex={0}
+                      aria-label={`Lyric cue ${cue.text} at ${formatLrcTimestamp(displayTime)}`}
+                      aria-valuemin={0}
+                      aria-valuemax={duration}
+                      aria-valuenow={displayTime}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        if (!onLyricsChange) {
+                          onSeek(cue.time);
+                          return;
+                        }
+                        setDraggingLyricPreview({
+                          id: cue.id,
+                          time: cue.time,
+                          snapped: false,
+                          deltaMs: 0,
+                          kindLabel: null,
+                          startClientX: e.clientX,
+                          hasMoved: false,
+                        });
+                        setDragTarget('lyric');
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSeek(cue.time);
+                        }
+                      }}
+                      style={{ left: `${markerPct}%` }}
+                      className={`group absolute top-[16px] bottom-0 -translate-x-1/2 w-3 flex flex-col items-center z-[15] focus:outline-none ${
+                        onLyricsChange ? 'cursor-ew-resize' : 'cursor-pointer'
+                      }`}
+                    >
+                      <div
+                        className={`w-2 h-2 rotate-45 -mt-1 border transition-transform ${
+                          isDraggingThis
+                            ? 'bg-amber-300 border-amber-100 scale-125'
+                            : isActiveCue
+                            ? 'bg-amber-400 border-[#090b10] scale-110'
+                            : 'bg-amber-400/80 border-[#090b10] group-hover:scale-125 group-hover:bg-amber-300'
+                        }`}
+                      />
+                      <div
+                        className={`w-px flex-1 transition-colors ${
+                          isDraggingThis
+                            ? 'bg-amber-300'
+                            : isActiveCue
+                            ? 'bg-amber-400/75'
+                            : 'bg-amber-400/35 group-hover:bg-amber-300/80'
+                        }`}
+                      />
+                      <div
+                        className={`absolute -top-6 px-1.5 py-0.5 rounded bg-[#090b10]/95 border text-[10px] font-mono tabular-nums pointer-events-none whitespace-nowrap transition-opacity shadow-sm ${
+                          isDraggingThis
+                            ? 'opacity-100 border-amber-400/60 text-amber-200'
+                            : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 border-white/15 text-slate-200'
+                        }`}
+                      >
+                        {isDraggingThis && draggingLyricPreview.snapped
+                          ? `${formatLrcTimestamp(displayTime)} · ${draggingLyricPreview.kindLabel ?? 'beat'} (${draggingLyricPreview.deltaMs >= 0 ? '+' : ''}${draggingLyricPreview.deltaMs}ms)`
+                          : `${formatLrcTimestamp(displayTime)} · ${cue.text.slice(0, 22)}${cue.text.length > 22 ? '…' : ''}`}
+                      </div>
+                    </div>
+                  );
+                })}
+
               {/* Playhead Needle */}
               {isPlayInView && (
                 <div
@@ -1122,8 +1366,8 @@ export function TransportBar({
             />
             <span>{tapTempoCount === 1 ? 'Tap…' : 'Tap Tempo'}</span>
             {tapTempoBpm !== null && (
-              <span className="ml-0.5 px-1.5 py-0.5 rounded bg-[#090b10]/80 border border-cyan-400/25 text-[10px] font-mono tabular-nums text-cyan-300">
-                {tapTempoBpm} BPM · {beatSensitivity.toFixed(2)}×
+              <span className="font-mono tabular-nums text-[11px] text-cyan-300/90">
+                · {tapTempoBpm} BPM · {beatSensitivity.toFixed(2)}×
               </span>
             )}
           </button>

@@ -636,6 +636,7 @@ export function MixStudioModal({
       const needsBeatDetector =
         activeSettings.beatDetection ||
         Boolean(activeSettings.beatFlash) ||
+        Boolean(activeSettings.beatStrobe) ||
         Boolean(activeSettings.danceEnabled) ||
         (activeSettings.glitchIntensity ?? 0) > 0 ||
         (activeSettings.bassShake ?? 0) > 0 ||
@@ -998,6 +999,17 @@ export function MixStudioModal({
     ]
   );
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isApplying && !isExporting) {
+        handleCancelAndClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isApplying, isExporting, handleCancelAndClose]);
+
   if (!isOpen) return null;
 
   const activeBpm = detectedMixBpm ?? beatStateRef.current.estimatedBpm ?? 120;
@@ -1272,7 +1284,7 @@ export function MixStudioModal({
                   value={Math.min(previewTime, Math.max(0.1, totalDuration))}
                   onChange={(e) => handleScrubPreview(parseFloat(e.target.value))}
                   aria-label="Mix timeline scrubber"
-                  className="flex-1 min-w-[80px] accent-cyan-400 cursor-pointer disabled:opacity-40"
+                  className="studio-range flex-1 min-w-[80px]"
                 />
 
                 <button
@@ -1315,7 +1327,7 @@ export function MixStudioModal({
                     if (v > 0 && isMasterMuted) setIsMasterMuted(false);
                   }}
                   aria-label="Master preview volume"
-                  className="w-16 accent-cyan-400 cursor-pointer"
+                  className="studio-range w-16"
                 />
 
                 <div className="flex items-center p-0.5 rounded-lg bg-[#090b10] border border-white/[0.08]">
@@ -1434,7 +1446,7 @@ export function MixStudioModal({
                         const val = parseFloat(e.target.value);
                         setOptions((o) => ({ ...o, defaultCrossfadeSec: val }));
                       }}
-                      className="w-12 accent-cyan-400 cursor-pointer"
+                      className="studio-range w-12"
                     />
                     <span className="font-mono tabular-nums text-cyan-300 w-6 text-right">
                       {options.defaultCrossfadeSec.toFixed(1)}s
@@ -1748,7 +1760,7 @@ export function MixStudioModal({
                                               videoOpacity: parseFloat(e.target.value),
                                             })
                                           }
-                                          className="w-full accent-cyan-400 cursor-pointer"
+                                          className="studio-range w-full"
                                         />
                                       </label>
 
@@ -1805,7 +1817,7 @@ export function MixStudioModal({
                                             volume: parseFloat(e.target.value),
                                           })
                                         }
-                                        className="w-14 accent-cyan-400 cursor-pointer"
+                                        className="studio-range w-14"
                                       />
                                       <button
                                         type="button"
@@ -2035,7 +2047,7 @@ export function MixStudioModal({
                                       volume: parseFloat(e.target.value),
                                     })
                                   }
-                                  className="w-full accent-cyan-400 cursor-pointer"
+                                  className="studio-range w-full"
                                 />
                               </label>
                             </div>
@@ -2058,7 +2070,7 @@ export function MixStudioModal({
                                         videoOpacity: parseFloat(e.target.value),
                                       })
                                     }
-                                    className="w-full accent-cyan-400 cursor-pointer"
+                                    className="studio-range w-full"
                                   />
                                 </label>
                                 <label className="col-span-5 flex items-center gap-1.5">

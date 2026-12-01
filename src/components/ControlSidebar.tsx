@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeftRight,
@@ -16,6 +16,7 @@ import {
   LayoutTemplate,
   Link2,
   Loader2,
+  Magnet,
   Mic2,
   Palette,
   Plus,
@@ -55,6 +56,7 @@ import {
   SidebarTab,
   StudioSettings,
   VisualizerMode,
+  WatermarkPosition,
 } from '../types/studio';
 import {
   DANCE_AVATAR_OPTIONS,
@@ -105,6 +107,13 @@ import {
   suggestBeatSyncedTimestamps,
   suggestTimestampsForPlainLyrics,
 } from '../utils/lyricBeatAutoSync';
+import {
+  describeTransientKind,
+  detectWaveformTransients,
+  snapLyricLinesToTransients,
+  snapTimestampToNearestTransient,
+  WaveformTransientAnalysis,
+} from '../utils/waveformTransients';
 import { downloadPresetJson, formatPresetSummary } from '../utils/presetStorage';
 import { resolveAutoCycledColors } from '../utils/colorHarmony';
 import type { ActiveCoverArtPalette } from '../utils/coverColorExtractor';
@@ -112,6 +121,7 @@ import { ColorHarmonyPanel } from './ColorHarmonyPanel';
 import { ParticleSystemPanel } from './ParticleSystemPanel';
 import { PresetThumbnail } from './PresetThumbnail';
 import { SceneTransitionPanel } from './SceneTransitionPanel';
+import { ensurePulseWaveLogoLoaded, PULSEWAVE_LOGO_URL } from '../utils/watermarkAsset';
 
 interface ControlSidebarProps {
   activeTab: SidebarTab;
@@ -175,6 +185,7 @@ interface ControlSidebarProps {
   onOpenMixStudio?: () => void;
   onOpenDjStudio?: () => void;
   onOpenLinkDownloader?: () => void;
+  waveformTransients?: WaveformTransientAnalysis | null;
   containerClassName?: string;
 }
 
@@ -925,6 +936,7 @@ export function ControlSidebar({
   onOpenMixStudio,
   onOpenDjStudio,
   onOpenLinkDownloader,
+  waveformTransients,
   containerClassName,
 }: ControlSidebarProps) {
   const bgInputRef = useRef<HTMLInputElement>(null);
@@ -936,6 +948,17 @@ export function ControlSidebar({
   const autoCaptionsSectionRef = useRef<HTMLElement>(null);
   const danceSectionRef = useRef<HTMLElement>(null);
   const displayLayer = resolveDisplayLayer(settings);
+
+  const lyricSnapToBeat = settings.lyricSnapToBeat ?? true;
+  const lyricSnapWindowSec = settings.lyricSnapWindowSec ?? 0.3;
+
+  const transientAnalysis = useMemo(() => {
+    if (waveformTransients) return waveformTransients;
+    if (!audioBuffer) return null;
+    return detectWaveformTransients(audioBuffer, {
+      beatSensitivity: settings.beatSensitivity,
+    });
+  }, [waveformTransients, audioBuffer, settings.beatSensitivity]);
 
   useEffect(() => {
     if (activeTab === 'lyrics' && (isGeneratingCaptions || captionsNotice)) {
@@ -961,6 +984,12 @@ export function ControlSidebar({
   const [captionUploadNotice, setCaptionUploadNotice] = useState<{
     type: 'success' | 'error';
     text: string;
+  } | null>(null);
+  const [lastSnapFeedback, setLastSnapFeedback] = useState<{
+    cueId?: string;
+    text: string;
+    deltaMs: number;
+    snapped: boolean;
   } | null>(null);
   const [tapMode, setTapMode] = useState(false);
   const [tapLines, setTapLines] = useState<string[]>([]);
@@ -1065,22 +1094,83 @@ export function ControlSidebar({
     }
   };
 
+  const resolveManualTimestamp = (
+    rawTimeSec: number,
+    cueLabel: string,
+    cueId?: string,
+    forceSnap = false
+  ): {
+    time: number;
+    snapped: boolean;
+    deltaMs: number;
+    kindLabel: string | null;
+  } => {
+    const maxTime = duration > 0 ? Math.max(0, duration - 0.05) : Math.max(0, rawTimeSec);
+    const safeRaw = Number(Math.max(0, Math.min(maxTime, rawTimeSec)).toFixed(2));
+    const shouldSnap = forceSnap || lyricSnapToBeat;
+
+    if (!shouldSnap || !transientAnalysis || transientAnalysis.transients.length === 0) {
+      return { time: safeRaw, snapped: false, deltaMs: 0, kindLabel: null };
+    }
+
+    const res = snapTimestampToNearestTransient(safeRaw, transientAnalysis, {
+      maxWindowSec: lyricSnapWindowSec,
+      maxTimeSec: maxTime,
+    });
+
+    if (!res.snapped || !res.transient) {
+      setLastSnapFeedback({
+        cueId,
+        text: `No transient within ±${Math.round(lyricSnapWindowSec * 1000)}ms of [${formatLrcTimestamp(safeRaw)}]`,
+        deltaMs: 0,
+        snapped: false,
+      });
+      return { time: safeRaw, snapped: false, deltaMs: 0, kindLabel: null };
+    }
+
+    const kindLabel = describeTransientKind(res.transient.kind);
+    const sign = res.deltaMs > 0 ? '+' : '';
+    const shortLabel = cueLabel.length > 26 ? `${cueLabel.slice(0, 26)}…` : cueLabel;
+    setLastSnapFeedback({
+      cueId,
+      text:
+        Math.abs(res.deltaMs) >= 10
+          ? `Snapped "${shortLabel}" ${sign}${res.deltaMs}ms to ${kindLabel} at [${formatLrcTimestamp(res.snappedTime)}]`
+          : `"${shortLabel}" locked on ${kindLabel} at [${formatLrcTimestamp(res.snappedTime)}]`,
+      deltaMs: res.deltaMs,
+      snapped: true,
+    });
+
+    return {
+      time: res.snappedTime,
+      snapped: true,
+      deltaMs: res.deltaMs,
+      kindLabel,
+    };
+  };
+
   const handleQuickAddMediaCaption = () => {
     const cleaned = quickMediaCaption.trim();
     if (!cleaned) return;
+    const cueId = createLyricId();
+    const resolved = resolveManualTimestamp(currentTime, cleaned, cueId);
     const next = [
       ...lyrics,
       {
-        id: createLyricId(),
-        time: Number(currentTime.toFixed(2)),
+        id: cueId,
+        time: resolved.time,
         text: cleaned,
       },
     ].sort((a, b) => a.time - b.time);
     onLyricsChange(next);
     setQuickMediaCaption('');
+    const sign = resolved.deltaMs > 0 ? '+' : '';
     setCaptionUploadNotice({
       type: 'success',
-      text: `Added cue at [${formatLrcTimestamp(currentTime)}]`,
+      text:
+        resolved.snapped && Math.abs(resolved.deltaMs) >= 10
+          ? `Snapped cue ${sign}${resolved.deltaMs}ms to ${resolved.kindLabel ?? 'beat'} at [${formatLrcTimestamp(resolved.time)}]`
+          : `Added cue at [${formatLrcTimestamp(resolved.time)}]`,
     });
   };
 
@@ -1094,15 +1184,19 @@ export function ControlSidebar({
     setTapLines(cleanedLines);
     setTapIndex(0);
     setTapMode(true);
+    setLastSnapFeedback(null);
     onLyricsChange([]);
   };
 
   const stampCurrentLine = () => {
     if (!tapMode || tapIndex >= tapLines.length) return;
+    const lineText = tapLines[tapIndex];
+    const cueId = createLyricId();
+    const resolved = resolveManualTimestamp(currentTime, lineText, cueId);
     const newLine: LyricLine = {
-      id: createLyricId(),
-      time: Number(currentTime.toFixed(2)),
-      text: tapLines[tapIndex],
+      id: cueId,
+      time: resolved.time,
+      text: lineText,
     };
     const nextLyrics = [...lyrics, newLine].sort((a, b) => a.time - b.time);
     onLyricsChange(nextLyrics);
@@ -1162,6 +1256,27 @@ export function ControlSidebar({
       snapWindowSec,
       beatsPerLine: 2,
     });
+  };
+
+  const runSnapAllToTransients = () => {
+    if (!transientAnalysis || lyrics.length === 0) return;
+    setAutoSyncPreview(null);
+    const result = snapLyricLinesToTransients(lyrics, transientAnalysis, {
+      maxWindowSec: lyricSnapWindowSec,
+    });
+    onLyricsChange(result.lyrics);
+    const bpmText = transientAnalysis.estimatedBpm
+      ? ` (~${transientAnalysis.estimatedBpm} BPM)`
+      : '';
+    if (result.snappedCount > 0) {
+      setAutoSyncNotice(
+        `Snapped ${result.snappedCount} of ${result.totalCount} lyric markers to nearest waveform transients (avg ${result.averageAbsDeltaMs}ms shift)${bpmText}.`
+      );
+    } else {
+      setAutoSyncNotice(
+        `All ${result.totalCount} lyric markers are already locked to nearest waveform transients${bpmText}.`
+      );
+    }
   };
 
   const runAutoAlignAll = () => {
@@ -1304,7 +1419,7 @@ export function ControlSidebar({
       {/* Segmented Tab Navigation */}
       <nav
         aria-label="Studio sections"
-        className="p-2 border-b border-white/[0.08] grid grid-cols-6 gap-1 shrink-0"
+        className="p-1.5 sm:p-2 border-b border-white/[0.08] grid grid-cols-6 gap-0.5 sm:gap-1 shrink-0"
       >
         {TABS.map((tab) => {
           const Icon = tab.icon;
@@ -1314,14 +1429,14 @@ export function ControlSidebar({
               key={tab.id}
               type="button"
               onClick={() => onTabChange(tab.id)}
-              className={`py-2 px-0.5 rounded-lg text-[10.5px] font-medium flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              className={`py-2 px-0.5 rounded-lg text-[10px] sm:text-[10.5px] font-medium flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap min-w-0 ${
                 active
                   ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04] border border-transparent'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{tab.label}</span>
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate max-w-full">{tab.label}</span>
             </button>
           );
         })}
@@ -3613,7 +3728,87 @@ export function ControlSidebar({
                 })()}
               </div>
 
-              {settings.beatDetection || settings.beatFlash ? (
+              {/* Strobe (Binary Hard-Cutoff Brightness Toggle On Beat) */}
+              <div className="space-y-2.5 pt-1 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-200">Strobe</div>
+                    <p className="text-[10.5px] text-slate-400 leading-snug">
+                      Toggles background brightness on detected beats with a hard binary cutoff.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Strobe"
+                    aria-checked={Boolean(settings.beatStrobe)}
+                    onClick={() =>
+                      onUpdateSettings({
+                        beatStrobe: !settings.beatStrobe,
+                      })
+                    }
+                    className={`w-9 h-5 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                      settings.beatStrobe ? 'bg-cyan-500' : 'bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                        settings.beatStrobe ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {settings.beatStrobe && (() => {
+                  const strobeIntensity = Math.max(
+                    0,
+                    Math.min(1, settings.beatStrobeIntensity ?? 0.75)
+                  );
+                  return (
+                    <div className="rounded-lg bg-[#0d1118]/90 border border-white/[0.07] p-2.5 space-y-2">
+                      <div>
+                        <div className="flex justify-between text-[11px] mb-1">
+                          <span className="text-slate-300">
+                            Strobe Brightness
+                            {midiMappingBadges?.beatStrobeIntensity && (
+                              <span className="ml-1.5 font-mono text-[10px] text-cyan-400/85">
+                                · {midiMappingBadges.beatStrobeIntensity}
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono tabular-nums text-cyan-400">
+                            {strobeIntensity <= 0.005
+                              ? 'Off'
+                              : `${Math.round(strobeIntensity * 100)}%`}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Strobe Brightness"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={strobeIntensity}
+                          onChange={(e) =>
+                            onUpdateSettings({
+                              beatStrobeIntensity: parseFloat(e.target.value),
+                            })
+                          }
+                          className="studio-range w-full"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[10.5px] text-slate-400">
+                        <span>Gate · Binary Cutoff</span>
+                        <span className="font-mono tabular-nums text-slate-300">
+                          Step ON / OFF
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {settings.beatDetection || settings.beatFlash || settings.beatStrobe ? (
                 <div className="space-y-3 pt-0.5">
                   <div>
                     <div className="flex justify-between text-[11px] mb-1">
@@ -3661,7 +3856,7 @@ export function ControlSidebar({
                     drum peaks and trigger shockwave, burst &amp; flash animations.
                   </p>
 
-                  {(settings.beatDetection || settings.beatFlash) && (
+                  {(settings.beatDetection || settings.beatFlash || settings.beatStrobe) && (
                     <div className="pt-2.5 mt-1 border-t border-white/[0.06] space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0">
@@ -5175,6 +5370,148 @@ export function ControlSidebar({
               onUpdateSettings={onUpdateSettings}
               onPreviewTransition={onPreviewSceneTransition}
             />
+
+            <hr className="border-white/[0.07]" />
+
+            {/* Corner Watermark Overlay */}
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <ImageIcon className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <h2 className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-300 truncate">
+                    Corner Watermark
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(settings.watermarkEnabled)}
+                  aria-label="Toggle PulseWave corner watermark overlay"
+                  onClick={() => {
+                    const nextEnabled = !settings.watermarkEnabled;
+                    if (nextEnabled) {
+                      void ensurePulseWaveLogoLoaded();
+                    }
+                    onUpdateSettings({ watermarkEnabled: nextEnabled });
+                  }}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                    settings.watermarkEnabled
+                      ? 'bg-cyan-500/35 border-cyan-400/60'
+                      : 'bg-white/[0.07] border-white/[0.12]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                      settings.watermarkEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-[#090b10] border border-white/[0.08] space-y-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-20 h-11 rounded border border-white/[0.1] bg-[#050609] overflow-hidden shrink-0 flex items-center justify-center p-1">
+                    <img
+                      src={PULSEWAVE_LOGO_URL}
+                      alt="PulseWave cyberpunk watermark logo"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-slate-200 truncate">
+                      PulseWave Logo Overlay
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                      Optional neon cyan &amp; magenta corner stamp for preview and video exports.
+                    </p>
+                  </div>
+                </div>
+
+                {settings.watermarkEnabled && (
+                  <div className="pt-2.5 border-t border-white/[0.07] space-y-3">
+                    <div className="space-y-1.5">
+                      <span className="text-[11px] font-medium text-slate-300 block">
+                        Corner Position
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'top-left', label: 'Top Left' },
+                            { id: 'top-right', label: 'Top Right' },
+                            { id: 'bottom-left', label: 'Bottom Left' },
+                            { id: 'bottom-right', label: 'Bottom Right' },
+                          ] as Array<{ id: WatermarkPosition; label: string }>
+                        ).map((corner) => {
+                          const isSelected =
+                            (settings.watermarkPosition ?? 'bottom-right') === corner.id;
+                          return (
+                            <button
+                              key={corner.id}
+                              type="button"
+                              onClick={() => onUpdateSettings({ watermarkPosition: corner.id })}
+                              className={`px-2 py-1.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
+                                  : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-slate-200 hover:border-white/[0.18]'
+                              }`}
+                            >
+                              {corner.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <label htmlFor="watermark-opacity-slider" className="text-slate-300 font-medium">
+                          Opacity
+                        </label>
+                        <span className="font-mono tabular-nums text-cyan-300">
+                          {Math.round((settings.watermarkOpacity ?? 0.78) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="watermark-opacity-slider"
+                        type="range"
+                        min={15}
+                        max={100}
+                        step={1}
+                        value={Math.round((settings.watermarkOpacity ?? 0.78) * 100)}
+                        onChange={(e) =>
+                          onUpdateSettings({ watermarkOpacity: Number(e.target.value) / 100 })
+                        }
+                        className="studio-range w-full"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <label htmlFor="watermark-size-slider" className="text-slate-300 font-medium">
+                          Logo Scale
+                        </label>
+                        <span className="font-mono tabular-nums text-cyan-300">
+                          {Math.round((settings.watermarkSize ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="watermark-size-slider"
+                        type="range"
+                        min={50}
+                        max={160}
+                        step={5}
+                        value={Math.round((settings.watermarkSize ?? 1) * 100)}
+                        onChange={(e) =>
+                          onUpdateSettings({ watermarkSize: Number(e.target.value) / 100 })
+                        }
+                        className="studio-range w-full"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
           </>
         )}
 
@@ -5960,13 +6297,22 @@ export function ControlSidebar({
                     <span className="text-cyan-300 font-semibold">
                       Tap-to-Sync ({tapIndex + 1} / {tapLines.length})
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setTapMode(false)}
-                      className="text-slate-400 hover:text-slate-200 cursor-pointer"
-                    >
-                      Exit
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {hasAudio && (
+                        <span className="font-mono tabular-nums text-[10px] text-slate-400">
+                          {lyricSnapToBeat
+                            ? `Snap ±${Math.round(lyricSnapWindowSec * 1000)}ms`
+                            : 'Free timing'}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setTapMode(false)}
+                        className="text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        Exit
+                      </button>
+                    </div>
                   </div>
 
                   <div className="p-2.5 rounded bg-white/[0.04] text-xs font-medium text-slate-100">
@@ -5979,7 +6325,7 @@ export function ControlSidebar({
                       onClick={stampCurrentLine}
                       className="flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors cursor-pointer"
                     >
-                      Tap to Stamp [{formatLrcTimestamp(currentTime)}]
+                      {lyricSnapToBeat && hasAudio ? 'Tap & Snap' : 'Tap to Stamp'} [{formatLrcTimestamp(currentTime)}]
                     </button>
                     {tapIndex > 0 && (
                       <button
@@ -6000,6 +6346,94 @@ export function ControlSidebar({
                   </p>
                 </div>
               )}
+
+              {/* AI Snap-to-Beat for Manual Lyric Markers */}
+              <div className="p-2.5 rounded-lg bg-[#090b10] border border-white/[0.08] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <Magnet className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <span className="text-xs font-semibold text-slate-200">
+                        Snap to Beat (AI Transients)
+                      </span>
+                    </div>
+                    <p className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
+                      Automatically adjusts manual Tap-to-Sync, Add Cue, and waveform marker timestamps to the nearest waveform transient.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Toggle AI Snap to Beat for lyric markers"
+                    aria-checked={lyricSnapToBeat}
+                    onClick={() =>
+                      onUpdateSettings({ lyricSnapToBeat: !lyricSnapToBeat })
+                    }
+                    className={`w-10 h-5 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                      lyricSnapToBeat ? 'bg-cyan-400' : 'bg-white/[0.14]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-4 h-4 rounded-full bg-[#090b10] transition-transform ${
+                        lyricSnapToBeat ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.07]">
+                  <span className="text-[10.5px] font-mono tabular-nums text-slate-400 truncate">
+                    {transientAnalysis && transientAnalysis.transients.length > 0
+                      ? `${transientAnalysis.transients.length} transients${
+                          transientAnalysis.estimatedBpm
+                            ? ` · ~${transientAnalysis.estimatedBpm} BPM`
+                            : ''
+                        }`
+                      : 'Load audio to detect transients'}
+                  </span>
+                  <div className="grid grid-cols-3 gap-1 shrink-0" role="group" aria-label="Snap window radius">
+                    {([0.15, 0.3, 0.5] as const).map((winSec) => {
+                      const active = Math.abs(lyricSnapWindowSec - winSec) < 0.04;
+                      return (
+                        <button
+                          key={winSec}
+                          type="button"
+                          onClick={() =>
+                            onUpdateSettings({ lyricSnapWindowSec: winSec })
+                          }
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-cyan-400 text-[#090b10] border-cyan-400 font-semibold'
+                              : 'bg-[#121620] text-slate-300 border-white/[0.08] hover:border-white/[0.18]'
+                          }`}
+                        >
+                          ±{Math.round(winSec * 1000)}ms
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {lastSnapFeedback && (
+                  <div
+                    role="status"
+                    className={`px-2.5 py-1.5 rounded border text-[10.5px] font-mono tabular-nums flex items-center justify-between gap-2 ${
+                      lastSnapFeedback.snapped
+                        ? 'bg-cyan-500/10 border-cyan-400/30 text-cyan-200'
+                        : 'bg-white/[0.03] border-white/[0.08] text-slate-400'
+                    }`}
+                  >
+                    <span className="truncate">{lastSnapFeedback.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setLastSnapFeedback(null)}
+                      className="text-[10px] opacity-75 hover:opacity-100 shrink-0 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </div>
             </section>
 
             <hr className="border-white/[0.07]" />
@@ -6022,11 +6456,17 @@ export function ControlSidebar({
                   <button
                     type="button"
                     onClick={() => {
+                      const cueId = createLyricId();
+                      const resolved = resolveManualTimestamp(
+                        currentTime,
+                        'New lyric line',
+                        cueId
+                      );
                       const next = [
                         ...lyrics,
                         {
-                          id: createLyricId(),
-                          time: Number(currentTime.toFixed(2)),
+                          id: cueId,
+                          time: resolved.time,
                           text: 'New lyric line',
                         },
                       ].sort((a, b) => a.time - b.time);
@@ -6040,15 +6480,25 @@ export function ControlSidebar({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  disabled={!hasAudio || lyrics.length === 0 || !transientAnalysis?.transients.length}
+                  onClick={runSnapAllToTransients}
+                  title="Snap all existing lyric markers to their nearest detected waveform transients"
+                  className="py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 transition-colors flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  <Magnet className="w-3 h-3 text-cyan-300 shrink-0" />
+                  <span>Snap All</span>
+                </button>
                 <button
                   type="button"
                   disabled={!hasAudio || lyrics.length === 0}
                   onClick={runAutoAlignAll}
                   title="Use audio amplitude peaks to snap all lyric cues to the nearest high-energy beats"
-                  className="py-1.5 px-2.5 rounded-lg text-[11px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                  className="py-1.5 px-2 rounded-lg text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 border border-white/[0.1] transition-colors flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                 >
-                  <AudioWaveform className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <AudioWaveform className="w-3 h-3 text-cyan-400 shrink-0" />
                   <span>Auto-Align</span>
                 </button>
                 <button
@@ -6056,10 +6506,10 @@ export function ControlSidebar({
                   disabled={!hasAudio || lyrics.length === 0}
                   onClick={() => runAutoSyncExisting(0.45)}
                   title="Preview and adjust beat alignment suggestions per lyric cue"
-                  className="py-1.5 px-2.5 rounded-lg text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 border border-white/[0.1] transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                  className="py-1.5 px-2 rounded-lg text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.11] text-slate-200 border border-white/[0.1] transition-colors flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                 >
-                  <Activity className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-                  <span>Review Beats</span>
+                  <Activity className="w-3 h-3 text-slate-300 shrink-0" />
+                  <span>Review</span>
                 </button>
               </div>
 
@@ -6240,10 +6690,40 @@ export function ControlSidebar({
                         key={line.id}
                         line={line}
                         isActive={line.id === activeId}
+                        canSnap={Boolean(hasAudio && transientAnalysis && transientAnalysis.transients.length > 0)}
+                        snapBadge={
+                          lastSnapFeedback?.cueId === line.id && lastSnapFeedback.snapped && Math.abs(lastSnapFeedback.deltaMs) >= 10
+                            ? `${lastSnapFeedback.deltaMs > 0 ? '+' : ''}${lastSnapFeedback.deltaMs}ms`
+                            : null
+                        }
                         onSeek={() => onSeek(line.time)}
-                        onUpdate={(updated) => {
+                        onSnap={() => {
+                          const resolved = resolveManualTimestamp(
+                            line.time,
+                            line.text,
+                            line.id,
+                            true
+                          );
                           const next = lyrics
-                            .map((l) => (l.id === line.id ? updated : l))
+                            .map((l) =>
+                              l.id === line.id ? { ...l, time: resolved.time } : l
+                            )
+                            .sort((a, b) => a.time - b.time);
+                          onLyricsChange(next);
+                        }}
+                        onUpdate={(updated) => {
+                          let nextTime = updated.time;
+                          if (Math.abs(updated.time - line.time) >= 0.005) {
+                            nextTime = resolveManualTimestamp(
+                              updated.time,
+                              updated.text,
+                              line.id
+                            ).time;
+                          }
+                          const next = lyrics
+                            .map((l) =>
+                              l.id === line.id ? { ...updated, time: nextTime } : l
+                            )
                             .sort((a, b) => a.time - b.time);
                           onLyricsChange(next);
                         }}
@@ -6959,12 +7439,24 @@ export function ControlSidebar({
 interface LyricCueRowProps {
   line: LyricLine;
   isActive: boolean;
+  canSnap?: boolean;
+  snapBadge?: string | null;
   onSeek: () => void;
+  onSnap?: () => void;
   onUpdate: (line: LyricLine) => void;
   onDelete: () => void;
 }
 
-function LyricCueRow({ line, isActive, onSeek, onUpdate, onDelete }: LyricCueRowProps) {
+function LyricCueRow({
+  line,
+  isActive,
+  canSnap = false,
+  snapBadge = null,
+  onSeek,
+  onSnap,
+  onUpdate,
+  onDelete,
+}: LyricCueRowProps) {
   const [timeStr, setTimeStr] = useState(formatLrcTimestamp(line.time));
 
   useEffect(() => {
@@ -6977,7 +7469,8 @@ function LyricCueRow({ line, isActive, onSeek, onUpdate, onDelete }: LyricCueRow
       setTimeStr(formatLrcTimestamp(line.time));
       return;
     }
-    onUpdate({ ...line, time: Number(parsed.toFixed(2)) });
+    const normalized = Number(parsed.toFixed(2));
+    onUpdate({ ...line, time: normalized });
   };
 
   return (
@@ -7004,6 +7497,22 @@ function LyricCueRow({ line, isActive, onSeek, onUpdate, onDelete }: LyricCueRow
         onChange={(e) => onUpdate({ ...line, text: e.target.value })}
         className="flex-1 min-w-0 px-1.5 py-1 rounded bg-transparent text-xs text-slate-200 focus:outline-none focus:bg-white/[0.04]"
       />
+      {snapBadge && (
+        <span className="text-[10px] font-mono tabular-nums text-amber-300 shrink-0">
+          {snapBadge}
+        </span>
+      )}
+      {canSnap && onSnap && (
+        <button
+          type="button"
+          onClick={onSnap}
+          title="Snap marker to nearest waveform transient"
+          aria-label={`Snap "${line.text}" to nearest beat transient`}
+          className="p-1 rounded text-slate-500 hover:text-cyan-300 transition-colors shrink-0 cursor-pointer"
+        >
+          <Magnet className="w-3.5 h-3.5" />
+        </button>
+      )}
       <button
         type="button"
         onClick={onDelete}

@@ -4,6 +4,7 @@ import {
   BookmarkPlus,
   Cable,
   Check,
+  ChevronDown,
   Clock,
   Disc3,
   Download,
@@ -21,6 +22,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Undo2,
+  Wrench,
 } from 'lucide-react';
 import type { HistoryTimelineItem } from '../hooks/useStudioHistory';
 import {
@@ -145,22 +147,34 @@ export function TopBar({
 }: TopBarProps) {
   const ratioInfo = resolveExportDimensions(aspectRatio, exportResolution);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isToolsOpen, setIsToolsOpen] = useState(false);
   const [snapshotLabel, setSnapshotLabel] = useState('');
   const historyMenuRef = useRef<HTMLDivElement | null>(null);
+  const toolsMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!isHistoryOpen) return;
+    if (!isHistoryOpen && !isToolsOpen) return;
     const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
       if (
+        isHistoryOpen &&
         historyMenuRef.current &&
-        !historyMenuRef.current.contains(e.target as Node)
+        !historyMenuRef.current.contains(target)
       ) {
         setIsHistoryOpen(false);
+      }
+      if (
+        isToolsOpen &&
+        toolsMenuRef.current &&
+        !toolsMenuRef.current.contains(target)
+      ) {
+        setIsToolsOpen(false);
       }
     };
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsHistoryOpen(false);
+        setIsToolsOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -169,9 +183,10 @@ export function TopBar({
       document.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEscape);
     };
-  }, [isHistoryOpen]);
+  }, [isHistoryOpen, isToolsOpen]);
 
   const orderedEntries = [...historyEntries].reverse();
+  const hasActiveToolsState = mixClipCount > 0 || (midiEnabled && midiActiveCount > 0);
 
   const handleCaptureSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -180,39 +195,39 @@ export function TopBar({
   };
 
   return (
-    <header className="h-14 shrink-0 border-b border-white/[0.08] bg-[#121620] px-4 lg:px-5 flex items-center justify-between gap-3">
-      <div className="flex items-center gap-3 min-w-0">
+    <header className="h-14 shrink-0 border-b border-white/[0.08] bg-[#121620] px-3 sm:px-4 lg:px-5 flex items-center justify-between gap-2 sm:gap-3">
+      <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
         <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center shrink-0 text-cyan-400">
           <AudioWaveform className="w-4 h-4" />
         </div>
-        <span className="text-[15px] font-semibold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
+        <span className="hidden sm:inline text-[15px] font-semibold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
           PulseWave Studio
         </span>
 
         {/* Projects Library Selector + Quick Save */}
-        <div className="flex items-center gap-1.5 pl-2.5 border-l border-white/[0.08] min-w-0">
+        <div className="flex items-center gap-1.5 sm:pl-2.5 sm:border-l sm:border-white/[0.08] min-w-0">
           <button
             type="button"
             onClick={onOpenProjects}
             disabled={isExporting}
-            title={`Projects — Completed & Non-Completed (${activeProjectName})`}
+            title={`Projects (${projectCount}) — ${activeProjectName} (${
+              activeProjectCompleted ? 'Completed' : 'In progress'
+            })`}
             className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#090b10] hover:bg-white/[0.07] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 min-w-0 cursor-pointer disabled:opacity-40"
           >
             <FolderOpen className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            <span className="font-semibold text-slate-100 shrink-0">Projects</span>
-            {projectCount > 0 && (
-              <span className="font-mono tabular-nums text-[10px] text-cyan-300 bg-cyan-500/12 border border-cyan-400/25 rounded px-1 py-0.2 shrink-0">
-                {projectCount}
-              </span>
-            )}
-            <span className="hidden md:inline text-slate-500 shrink-0">·</span>
-            <span
-              className={`hidden md:inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
-                activeProjectCompleted ? 'bg-emerald-400' : 'bg-amber-400'
-              }`}
-              title={activeProjectCompleted ? 'Completed project' : 'Non-completed project'}
-            />
-            <span className="hidden md:inline truncate max-w-[110px] text-slate-300">
+            <span className="font-semibold text-slate-100 shrink-0">
+              Projects
+              {projectCount > 0 && (
+                <span className="ml-1 font-mono tabular-nums text-[11px] font-normal text-cyan-300">
+                  ({projectCount})
+                </span>
+              )}
+            </span>
+            <span className="hidden xl:inline text-slate-600 shrink-0" aria-hidden="true">
+              ·
+            </span>
+            <span className="hidden xl:inline truncate max-w-[115px] text-slate-300">
               {activeProjectName}
             </span>
           </button>
@@ -254,8 +269,8 @@ export function TopBar({
         </div>
 
         {audioFileName && (
-          <div className="hidden xl:flex items-center gap-2 text-xs text-slate-400 min-w-0 pl-2 border-l border-white/[0.08]">
-            <span className="truncate max-w-[180px] text-slate-300 font-medium">
+          <div className="hidden 2xl:flex items-center gap-2 text-xs text-slate-400 min-w-0 pl-2 border-l border-white/[0.08]">
+            <span className="truncate max-w-[160px] text-slate-300 font-medium">
               {audioFileName}
             </span>
             <span aria-hidden="true">·</span>
@@ -270,10 +285,11 @@ export function TopBar({
         )}
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* History Group */}
         <div
           ref={historyMenuRef}
-          className="relative flex items-center gap-1 pr-2 border-r border-white/[0.08]"
+          className="relative flex items-center gap-0.5 sm:gap-1 pr-1.5 sm:pr-2 border-r border-white/[0.08]"
           role="group"
           aria-label="History controls"
         >
@@ -299,18 +315,21 @@ export function TopBar({
           </button>
           <button
             type="button"
-            onClick={() => setIsHistoryOpen((o) => !o)}
+            onClick={() => {
+              setIsToolsOpen(false);
+              setIsHistoryOpen((o) => !o);
+            }}
             disabled={isExporting}
             aria-expanded={isHistoryOpen}
             title="Project State Snapshots & Undo/Redo Timeline"
-            className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40 ${
+            className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap ${
               isHistoryOpen
                 ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
                 : 'bg-[#090b10] hover:bg-white/[0.07] border-white/[0.08] text-slate-300'
             }`}
           >
             <History className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden lg:inline">Snapshots</span>
+            <span className="hidden xl:inline">Snapshots</span>
             <span className="font-mono tabular-nums text-[10px] text-slate-400">
               {historyEntries.length}
             </span>
@@ -436,86 +455,210 @@ export function TopBar({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onLoadDemo}
-          disabled={isGeneratingDemo || isExporting}
-          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="hidden md:inline">
-            {isGeneratingDemo ? 'Synthesizing...' : 'Load Demo Beat'}
-          </span>
-        </button>
+        {/* Inline Studio Tools on wide screens (2xl+) */}
+        <div className="hidden 2xl:flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onLoadDemo}
+            disabled={isGeneratingDemo || isExporting}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{isGeneratingDemo ? 'Synthesizing...' : 'Load Demo Beat'}</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={onOpenLinkDownloader}
-          disabled={isExporting}
-          title="Paste a link to download video/audio or load into Studio"
-          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
-        >
-          <Link2 className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="hidden md:inline">Paste Link</span>
-        </button>
+          <button
+            type="button"
+            onClick={onOpenLinkDownloader}
+            disabled={isExporting}
+            title="Paste a link to download video/audio or load into Studio"
+            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
+          >
+            <Link2 className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Paste Link</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={onOpenMixStudio}
-          disabled={isExporting}
-          title="Mix multiple audio and video files into one combined MP4"
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer ${
-            mixClipCount > 0
-              ? 'bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border-cyan-400/35'
-              : 'bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/[0.08]'
-          }`}
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="hidden md:inline">
-            {mixClipCount > 0 ? `Mix (${mixClipCount})` : 'Mix Audio/Video'}
-          </span>
-        </button>
+          <button
+            type="button"
+            onClick={onOpenMixStudio}
+            disabled={isExporting}
+            title="Mix multiple audio and video files into one combined MP4"
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer ${
+              mixClipCount > 0
+                ? 'bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border-cyan-400/35'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/[0.08]'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{mixClipCount > 0 ? `Mix (${mixClipCount})` : 'Mix Audio/Video'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenMidi}
+            disabled={isExporting}
+            title={
+              midiConnectedCount > 0
+                ? `MIDI Mapping (${midiConnectedCount} controller connected · ${midiActiveCount} active bindings)`
+                : 'Configure physical MIDI controller fader & knob mappings'
+            }
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+              midiEnabled && midiActiveCount > 0
+                ? 'bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border-cyan-400/35'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/[0.08]'
+            }`}
+          >
+            <Cable className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{midiActiveCount > 0 ? `MIDI (${midiActiveCount})` : 'MIDI'}</span>
+          </button>
+        </div>
+
+        {/* Compact Studio Tools Dropdown below 2xl so nothing clips on 1024-1440px screens */}
+        <div ref={toolsMenuRef} className="relative 2xl:hidden">
+          <button
+            type="button"
+            onClick={() => {
+              setIsHistoryOpen(false);
+              setIsToolsOpen((o) => !o);
+            }}
+            disabled={isExporting}
+            aria-expanded={isToolsOpen}
+            title="Demo Beat, Link Downloader, Audio/Video Mixer & MIDI Mapping"
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer ${
+              isToolsOpen || hasActiveToolsState
+                ? 'bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border-cyan-400/35'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/[0.08]'
+            }`}
+          >
+            <Wrench className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="hidden md:inline">Tools</span>
+            <ChevronDown
+              className={`w-3 h-3 text-slate-400 transition-transform ${
+                isToolsOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {isToolsOpen && (
+            <div className="absolute right-0 top-full mt-2 w-64 rounded-xl bg-[#121620] border border-white/[0.12] shadow-2xl z-50 p-1.5 space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsToolsOpen(false);
+                  onLoadDemo();
+                }}
+                disabled={isGeneratingDemo || isExporting}
+                className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-white/[0.07] transition-colors flex items-center gap-2.5 cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-100">
+                    {isGeneratingDemo ? 'Synthesizing Demo...' : 'Load Demo Beat'}
+                  </div>
+                  <div className="text-[10.5px] text-slate-400">
+                    32s synthesized track with synced lyrics
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsToolsOpen(false);
+                  onOpenLinkDownloader();
+                }}
+                disabled={isExporting}
+                className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-white/[0.07] transition-colors flex items-center gap-2.5 cursor-pointer disabled:opacity-40"
+              >
+                <Link2 className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-100">Paste Media Link</div>
+                  <div className="text-[10.5px] text-slate-400">
+                    Import video or audio from URL
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsToolsOpen(false);
+                  onOpenMixStudio();
+                }}
+                disabled={isExporting}
+                className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-white/[0.07] transition-colors flex items-center justify-between gap-2 cursor-pointer disabled:opacity-40"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <SlidersHorizontal className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-100">Mix Audio / Video</div>
+                    <div className="text-[10.5px] text-slate-400">
+                      Multi-track timeline &amp; blend layers
+                    </div>
+                  </div>
+                </div>
+                {mixClipCount > 0 && (
+                  <span className="font-mono tabular-nums text-[11px] text-cyan-300 shrink-0">
+                    ({mixClipCount})
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsToolsOpen(false);
+                  onOpenMidi();
+                }}
+                disabled={isExporting}
+                className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-white/[0.07] transition-colors flex items-center justify-between gap-2 cursor-pointer disabled:opacity-40"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Cable className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-100">MIDI Mapping</div>
+                    <div className="text-[10.5px] text-slate-400">
+                      {midiConnectedCount > 0
+                        ? `${midiConnectedCount} controller connected`
+                        : 'Hardware faders & knobs'}
+                    </div>
+                  </div>
+                </div>
+                {midiActiveCount > 0 && (
+                  <span className="font-mono tabular-nums text-[11px] text-cyan-300 shrink-0">
+                    ({midiActiveCount})
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
           onClick={onOpenDjStudio}
           disabled={isExporting}
           title="Open DJ Beat & Lyric Mix Studio"
-          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gradient-to-r from-cyan-500/12 to-fuchsia-500/12 hover:from-cyan-500/20 hover:to-fuchsia-500/20 text-slate-100 border border-cyan-400/30 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
+          className="px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium bg-gradient-to-r from-cyan-500/12 to-fuchsia-500/12 hover:from-cyan-500/20 hover:to-fuchsia-500/20 text-slate-100 border border-cyan-400/30 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
         >
           <Disc3 className="w-3.5 h-3.5 text-fuchsia-400" />
-          <span className="hidden md:inline">DJ Studio</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenMidi}
-          disabled={isExporting}
-          title={
-            midiConnectedCount > 0
-              ? `MIDI Mapping (${midiConnectedCount} controller connected · ${midiActiveCount} active bindings)`
-              : 'Configure physical MIDI controller fader & knob mappings'
-          }
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
-            midiEnabled && midiActiveCount > 0
-              ? 'bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border-cyan-400/35'
-              : 'bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/[0.08]'
-          }`}
-        >
-          <Cable className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="hidden md:inline">
-            {midiActiveCount > 0 ? `MIDI (${midiActiveCount})` : 'MIDI'}
-          </span>
+          <span className="hidden sm:inline">DJ Studio</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenBatchExport}
           disabled={!hasAudio || isExporting}
-          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          title="Open Batch Export Queue"
+          className="px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border border-white/[0.08] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
         >
           <Layers className="w-3.5 h-3.5 text-cyan-400" />
-          <span>{batchQueueCount > 0 ? `Batch (${batchQueueCount})` : 'Batch Export'}</span>
+          <span className="hidden md:inline">
+            {batchQueueCount > 0 ? `Batch (${batchQueueCount})` : 'Batch'}
+          </span>
+          <span className="hidden xl:inline">
+            {batchQueueCount > 0 ? '' : ' Export'}
+          </span>
         </button>
 
         <button
@@ -523,7 +666,7 @@ export function TopBar({
           onClick={onOpenShare}
           disabled={(!hasAudio && shareableCount === 0) || isExporting}
           title="Share finished MP4 to YouTube, TikTok, Facebook, Instagram, X, and LinkedIn"
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+          className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
             shareableCount > 0
               ? 'bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200 border-cyan-400/35'
               : 'bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/[0.08]'
@@ -539,7 +682,7 @@ export function TopBar({
           type="button"
           onClick={onExport}
           disabled={!hasAudio || isExporting}
-          className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-[#090b10] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />
           <span>Export MP4</span>

@@ -119,6 +119,17 @@ export function ShareModal({
     return () => clearTimeout(t);
   }, [copiedNotice]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSharingNative) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isSharingNative, onClose]);
+
   if (!isOpen) return null;
 
   const platformSpec =
@@ -397,14 +408,10 @@ export function ShareModal({
                           }}
                           className={`px-2.5 py-2 rounded-lg text-xs font-medium border transition-colors text-center whitespace-nowrap cursor-pointer ${
                             active
-                              ? 'bg-white/[0.1] border-cyan-400/50 text-white'
+                              ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
                               : 'bg-[#090b10] border-white/[0.08] text-slate-400 hover:text-slate-200 hover:border-white/[0.16]'
                           }`}
                         >
-                          <span
-                            className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle"
-                            style={{ backgroundColor: platform.accentHex }}
-                          />
                           {platform.shortLabel}
                         </button>
                       );

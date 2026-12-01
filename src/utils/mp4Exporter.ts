@@ -36,6 +36,7 @@ import {
   resolveSupportedVideoConfigForContainer,
 } from './videoConfig';
 import { selectBestMediaRecorderMime } from './videoMimeSupport';
+import { ensurePulseWaveLogoLoaded } from './watermarkAsset';
 
 export type DynamicBgResolver = (
   trackTimeSec: number,
@@ -611,10 +612,15 @@ async function exportProjectOnMainThread(options: {
       throw new Error('Failed to create 2D context for offline rendering.');
     }
 
+    if (settings.watermarkEnabled) {
+      await ensurePulseWaveLogoLoaded();
+    }
+
     const analyzer = new OfflineAudioAnalyzer(slicedBuffer, 2048);
     const needsBeatDetector =
       settings.beatDetection ||
       Boolean(settings.beatFlash) ||
+      Boolean(settings.beatStrobe) ||
       Boolean(settings.danceEnabled) ||
       (settings.glitchIntensity ?? 0) > 0 ||
       (settings.bassShake ?? 0) > 0 ||
@@ -893,10 +899,15 @@ async function exportProjectViaMediaRecorder(options: {
     }
   };
 
+  if (settings.watermarkEnabled) {
+    await ensurePulseWaveLogoLoaded();
+  }
+
   const analyzer = new OfflineAudioAnalyzer(slicedBuffer, 2048);
   const needsBeatDetector =
     settings.beatDetection ||
     Boolean(settings.beatFlash) ||
+    Boolean(settings.beatStrobe) ||
     Boolean(settings.danceEnabled) ||
     (settings.glitchIntensity ?? 0) > 0 ||
     (settings.bassShake ?? 0) > 0 ||

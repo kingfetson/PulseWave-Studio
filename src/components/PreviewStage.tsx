@@ -20,6 +20,11 @@ import {
   formatLrcTimestamp,
   parseCaptionsFile,
 } from '../utils/lrcParser';
+import {
+  describeTransientKind,
+  snapTimestampToNearestTransient,
+  WaveformTransientAnalysis,
+} from '../utils/waveformTransients';
 
 interface PreviewStageProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -42,6 +47,9 @@ interface PreviewStageProps {
   onLyricsChange: (lyrics: LyricLine[]) => void;
   onAutoGenerateCaptions: () => void;
   onOpenLyricsTab: () => void;
+  waveformTransients?: WaveformTransientAnalysis | null;
+  lyricSnapToBeat?: boolean;
+  lyricSnapWindowSec?: number;
 }
 
 export function PreviewStage({
@@ -65,9 +73,14 @@ export function PreviewStage({
   onLyricsChange,
   onAutoGenerateCaptions,
   onOpenLyricsTab,
+  waveformTransients,
+  lyricSnapToBeat = true,
+  lyricSnapWindowSec = 0.3,
 }: PreviewStageProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stageCaptionInputRef = useRef<HTMLInputElement>(null);
+  const captionsDrawerRef = useRef<HTMLDivElement>(null);
+  const captionsToggleBtnRef = useRef<HTMLButtonElement>(null);
   const [boxSize, setBoxSize] = useState<{ width: number; height: number }>({
     width: 640,
     height: 360,
@@ -120,6 +133,31 @@ export function PreviewStage({
     return () => window.clearTimeout(timer);
   }, [stageCaptionNotice]);
 
+  useEffect(() => {
+    if (!isCaptionsDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsCaptionsDrawerOpen(false);
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const targetNode = e.target as Node;
+      if (
+        captionsDrawerRef.current &&
+        !captionsDrawerRef.current.contains(targetNode) &&
+        !(captionsToggleBtnRef.current && captionsToggleBtnRef.current.contains(targetNode))
+      ) {
+        setIsCaptionsDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [isCaptionsDrawerOpen]);
+
   const handleStageCaptionFile = async (file: File) => {
     try {
       const text = await file.text();
@@ -152,11 +190,28 @@ export function PreviewStage({
   const handleAddQuickCaption = () => {
     const cleaned = quickLineText.trim();
     if (!cleaned) return;
+    let targetTime = Number(currentTime.toFixed(2));
+    let noticeText = `Added cue at [${formatLrcTimestamp(targetTime)}]`;
+
+    if (lyricSnapToBeat && waveformTransients && waveformTransients.transients.length > 0) {
+      const snapped = snapTimestampToNearestTransient(targetTime, waveformTransients, {
+        maxWindowSec: lyricSnapWindowSec,
+      });
+      if (snapped.snapped && snapped.transient) {
+        targetTime = snapped.snappedTime;
+        const sign = snapped.deltaMs > 0 ? '+' : '';
+        noticeText =
+          Math.abs(snapped.deltaMs) >= 10
+            ? `Snapped cue ${sign}${snapped.deltaMs}ms to ${describeTransientKind(snapped.transient.kind)} at [${formatLrcTimestamp(targetTime)}]`
+            : `Beat-locked cue at [${formatLrcTimestamp(targetTime)}]`;
+      }
+    }
+
     const next = [
       ...lyrics,
       {
         id: createLyricId(),
-        time: Number(currentTime.toFixed(2)),
+        time: targetTime,
         text: cleaned,
       },
     ].sort((a, b) => a.time - b.time);
@@ -164,7 +219,7 @@ export function PreviewStage({
     setQuickLineText('');
     setStageCaptionNotice({
       type: 'success',
-      text: `Added cue at [${formatLrcTimestamp(currentTime)}]`,
+      text: noticeText,
     });
   };
 
@@ -271,6 +326,7 @@ export function PreviewStage({
         )}
 
         <button
+          ref={captionsToggleBtnRef}
           type="button"
           onClick={() => setIsCaptionsDrawerOpen((open) => !open)}
           aria-expanded={isCaptionsDrawerOpen}
@@ -320,9 +376,10 @@ export function PreviewStage({
       {/* Video Stage Lyrics & Captions Drawer */}
       {isCaptionsDrawerOpen && (
         <div
+          ref={captionsDrawerRef}
           role="dialog"
           aria-label="Video Lyrics and Captions"
-          className="absolute top-13 right-3 z-30 w-[calc(100%-1.5rem)] max-w-[350px] rounded-xl bg-[#10141e]/95 backdrop-blur-md border border-white/[0.14] shadow-2xl shadow-black/75 p-3.5 space-y-3 select-text"
+          className="absolute top-13 right-3 z-30 w-[calc(100%-1.5rem)] max-w-[350px] max-h-[calc(100%-4rem)] overflow-y-auto studio-scroll rounded-xl bg-[#10141e]/95 backdrop-blur-md border border-white/[0.14] shadow-2xl shadow-black/75 p-3.5 space-y-3 select-text"
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">

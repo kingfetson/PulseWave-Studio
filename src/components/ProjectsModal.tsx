@@ -213,6 +213,30 @@ export function ProjectsModal({
     }
   }, [availableTagsWithCounts, selectedTagFilter]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !editingId &&
+        !tagEditingId &&
+        !isSavingProject &&
+        !isLoadingProject
+      ) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isOpen,
+    editingId,
+    tagEditingId,
+    isSavingProject,
+    isLoadingProject,
+    onClose,
+  ]);
+
   if (!isOpen) return null;
 
   const handleSaveNewSubmit = async (e: React.FormEvent) => {

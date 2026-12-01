@@ -30,6 +30,7 @@ import {
   StudioSettings,
   ThemePresetKey,
   VisualizerMode,
+  WatermarkPosition,
 } from '../types/studio';
 
 const STORAGE_KEY = 'pulsewave_saved_presets_v1';
@@ -177,6 +178,12 @@ const VALID_COVER_CARD_POSITIONS: CoverCardPosition[] = [
   'top-left',
   'top-center',
   'center',
+];
+const VALID_WATERMARK_POSITIONS: WatermarkPosition[] = [
+  'top-left',
+  'top-right',
+  'bottom-left',
+  'bottom-right',
 ];
 const VALID_FADE_TYPES: FadeType[] = ['linear', 'logarithmic', 'exponential'];
 const VALID_EXPORT_RESOLUTIONS: ExportResolution[] = ['720p', '1080p', '1440p'];
@@ -500,6 +507,13 @@ export function validateAndNormalizeSettings(
     beatFlashOpacity: Number(
       clampNumber(obj.beatFlashOpacity, 0, 1, fallback.beatFlashOpacity ?? 0.55).toFixed(2)
     ),
+    beatStrobe:
+      typeof obj.beatStrobe === 'boolean'
+        ? obj.beatStrobe
+        : fallback.beatStrobe ?? false,
+    beatStrobeIntensity: Number(
+      clampNumber(obj.beatStrobeIntensity, 0, 1, fallback.beatStrobeIntensity ?? 0.75).toFixed(2)
+    ),
     beatColorMappingEnabled:
       typeof obj.beatColorMappingEnabled === 'boolean'
         ? obj.beatColorMappingEnabled
@@ -642,6 +656,13 @@ export function validateAndNormalizeSettings(
     lyricPulseIntensity: Number(
       clampNumber(obj.lyricPulseIntensity, 0, 2, fallback.lyricPulseIntensity ?? 1).toFixed(2)
     ),
+    lyricSnapToBeat:
+      typeof obj.lyricSnapToBeat === 'boolean'
+        ? obj.lyricSnapToBeat
+        : fallback.lyricSnapToBeat ?? true,
+    lyricSnapWindowSec: Number(
+      clampNumber(obj.lyricSnapWindowSec, 0.08, 0.8, fallback.lyricSnapWindowSec ?? 0.3).toFixed(2)
+    ),
     bgBlur: Math.round(clampNumber(obj.bgBlur, 0, 30, fallback.bgBlur)),
     bgDim: Number(clampNumber(obj.bgDim, 0, 0.9, fallback.bgDim).toFixed(2)),
     bgFit: VALID_BG_FIT_MODES.includes(obj.bgFit as BackgroundFitMode)
@@ -682,6 +703,21 @@ export function validateAndNormalizeSettings(
     ),
     coverCardRadius: Math.round(
       clampNumber(obj.coverCardRadius, 0, 32, fallback.coverCardRadius ?? 14)
+    ),
+    watermarkEnabled:
+      typeof obj.watermarkEnabled === 'boolean'
+        ? obj.watermarkEnabled
+        : fallback.watermarkEnabled ?? false,
+    watermarkPosition: VALID_WATERMARK_POSITIONS.includes(
+      obj.watermarkPosition as WatermarkPosition
+    )
+      ? (obj.watermarkPosition as WatermarkPosition)
+      : fallback.watermarkPosition ?? 'bottom-right',
+    watermarkOpacity: Number(
+      clampNumber(obj.watermarkOpacity, 0.15, 1.0, fallback.watermarkOpacity ?? 0.78).toFixed(2)
+    ),
+    watermarkSize: Number(
+      clampNumber(obj.watermarkSize, 0.5, 1.6, fallback.watermarkSize ?? 1.0).toFixed(2)
     ),
     exportFps: obj.exportFps === 60 ? 60 : obj.exportFps === 30 ? 30 : fallback.exportFps,
     exportResolution: VALID_EXPORT_RESOLUTIONS.includes(obj.exportResolution as ExportResolution)

@@ -28,6 +28,7 @@ import {
   ResolvedVideoConfig,
   resolveSupportedVideoConfigForContainer,
 } from '../utils/videoConfig';
+import { ensurePulseWaveLogoLoaded } from '../utils/watermarkAsset';
 
 export interface WorkerFontDescriptor {
   family: string;
@@ -192,6 +193,7 @@ async function runWorkerExport(payload: StartWorkerExportPayload): Promise<void>
     const [, audioSelection] = await Promise.all([
       ensureWorkerFonts(fonts),
       resolveSupportedAudioConfig(numberOfChannels, sampleRate, audioBitrateBps),
+      settings.watermarkEnabled ? ensurePulseWaveLogoLoaded() : Promise.resolve(null),
     ]);
     if (isCancelled) {
       workerScope.postMessage({ type: 'cancelled' });
@@ -392,6 +394,7 @@ async function runWorkerExport(payload: StartWorkerExportPayload): Promise<void>
     const needsBeatDetector =
       settings.beatDetection ||
       Boolean(settings.beatFlash) ||
+      Boolean(settings.beatStrobe) ||
       Boolean(settings.danceEnabled) ||
       (settings.glitchIntensity ?? 0) > 0 ||
       (settings.bassShake ?? 0) > 0 ||

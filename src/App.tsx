@@ -143,6 +143,8 @@ import {
   TAP_TEMPO_IDLE_RESET_MS,
   TapSample,
 } from './utils/tapTempo';
+import { detectWaveformTransients } from './utils/waveformTransients';
+import { ensurePulseWaveLogoLoaded } from './utils/watermarkAsset';
 
 const DEFAULT_SETTINGS: StudioSettings = {
   aspectRatio: '16:9',
@@ -183,6 +185,8 @@ const DEFAULT_SETTINGS: StudioSettings = {
   lyricShadowIntensity: 1,
   lyricBeatSync: false,
   lyricPulseIntensity: 1,
+  lyricSnapToBeat: true,
+  lyricSnapWindowSec: 0.3,
   trackTitle: '',
   artistName: '',
   showTrackOverlay: true,
@@ -202,6 +206,10 @@ const DEFAULT_SETTINGS: StudioSettings = {
   coverCardPosition: 'top-left',
   coverCardSize: 1,
   coverCardRadius: 14,
+  watermarkEnabled: false,
+  watermarkPosition: 'bottom-right',
+  watermarkOpacity: 0.78,
+  watermarkSize: 1,
   exportFps: 30,
   exportResolution: '720p',
   bitratePreset: 'balanced',
@@ -213,6 +221,8 @@ const DEFAULT_SETTINGS: StudioSettings = {
   beatSensitivity: 1.25,
   beatFlash: false,
   beatFlashOpacity: 0.55,
+  beatStrobe: false,
+  beatStrobeIntensity: 0.75,
   beatColorMappingEnabled: false,
   beatColorLow: '#f43f5e',
   beatColorMid: '#a855f7',
@@ -407,6 +417,12 @@ export default function App() {
   useEffect(() => {
     if (isDjModalOpen) setHasMountedDjModal(true);
   }, [isDjModalOpen]);
+
+  useEffect(() => {
+    if (settings.watermarkEnabled) {
+      void ensurePulseWaveLogoLoaded();
+    }
+  }, [settings.watermarkEnabled]);
   const [batchJobs, setBatchJobs] = useState<BatchExportJob[]>([]);
   const [isBatchRunning, setIsBatchRunning] = useState(false);
   const [autoDownloadBatch, setAutoDownloadBatch] = useState(true);
@@ -998,6 +1014,7 @@ export default function App() {
         'sensitivity',
         'beatSensitivity',
         'beatFlashOpacity',
+        'beatStrobeIntensity',
         'barCount',
         'smoothing',
         'motionBlur',
@@ -1030,6 +1047,8 @@ export default function App() {
         'danceMedleyIntervalBeats',
         'danceMedleyIntervalSeconds',
         'danceMedleyBlendDuration',
+        'watermarkOpacity',
+        'watermarkSize',
       ]);
       const mergeKey =
         keys.length === 1 && coalescedKeys.has(keys[0])
@@ -3063,6 +3082,8 @@ export default function App() {
       isExportModalOpen ||
       exportState.status !== 'idle' ||
       isProjectsModalOpen ||
+      isShareModalOpen ||
+      isLinkDownloadModalOpen ||
       isMidiModalOpen ||
       isMixModalOpen ||
       isDjModalOpen;
@@ -3078,7 +3099,8 @@ export default function App() {
           tag === 'TEXTAREA' ||
           tag === 'SELECT' ||
           target.isContentEditable ||
-          Boolean(target.closest('[role="slider"]'))
+          Boolean(target.closest('[role="slider"]')) ||
+          Boolean(target.closest('[role="dialog"]'))
         ) {
           return;
         }
@@ -3124,10 +3146,12 @@ export default function App() {
     handleSeek,
     handleTogglePlay,
     isExportModalOpen,
+    isLinkDownloadModalOpen,
     isMidiModalOpen,
     isMixModalOpen,
     isDjModalOpen,
     isProjectsModalOpen,
+    isShareModalOpen,
     updateSettings,
   ]);
 
@@ -3218,6 +3242,7 @@ export default function App() {
       const needsBeatDetector =
         activeSettings.beatDetection ||
         Boolean(activeSettings.beatFlash) ||
+        Boolean(activeSettings.beatStrobe) ||
         Boolean(activeSettings.danceEnabled) ||
         (activeSettings.glitchIntensity ?? 0) > 0 ||
         (activeSettings.bassShake ?? 0) > 0 ||
@@ -4684,6 +4709,13 @@ export default function App() {
 
   const clipDuration = Math.max(0, trimEnd - trimStart);
 
+  const waveformTransients = useMemo(() => {
+    if (!audioBuffer) return null;
+    return detectWaveformTransients(audioBuffer, {
+      beatSensitivity: settings.beatSensitivity,
+    });
+  }, [audioBuffer, settings.beatSensitivity]);
+
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#090b10] text-slate-100 flex flex-col">
       <TopBar
@@ -4825,6 +4857,7 @@ export default function App() {
             setIsDjModalOpen(true);
           }}
           onOpenLinkDownloader={() => setIsLinkDownloadModalOpen(true)}
+          waveformTransients={waveformTransients}
         />
 
         <main className="flex-1 min-w-0 min-h-0 flex flex-col">
@@ -4854,6 +4887,9 @@ export default function App() {
             onLyricsChange={handleLyricsChange}
             onAutoGenerateCaptions={() => void handleAutoGenerateCaptions()}
             onOpenLyricsTab={() => setActiveTab('lyrics')}
+            waveformTransients={waveformTransients}
+            lyricSnapToBeat={settings.lyricSnapToBeat ?? true}
+            lyricSnapWindowSec={settings.lyricSnapWindowSec ?? 0.3}
           />
 
           <TransportBar
@@ -4893,6 +4929,14 @@ export default function App() {
             onAutoCaptions={() => void handleAutoGenerateCaptions()}
             onOpenBatchExport={handleOpenBatchExport}
             onExport={handleOpenSingleExport}
+            lyrics={lyrics}
+            onLyricsChange={handleLyricsChange}
+            waveformTransients={waveformTransients}
+            lyricSnapToBeat={settings.lyricSnapToBeat ?? true}
+            lyricSnapWindowSec={settings.lyricSnapWindowSec ?? 0.3}
+            onToggleLyricSnapToBeat={(enabled) =>
+              updateSettings({ lyricSnapToBeat: enabled })
+            }
           />
         </main>
       </div>
